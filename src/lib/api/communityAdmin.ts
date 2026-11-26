@@ -1,98 +1,98 @@
 import adminApi from '@/api/adminApi';
+import {
+  assertContract, counter, envelope, oneOf, record, requireDirectoryManager, stableId, standings, text, verificationLevels,
+  type ReporterStanding, type ReporterType, type VerificationLevel,
+} from '@/lib/communityReporter/directoryContract';
 
-export type VerificationLevel = 'community_default' | 'pending' | 'verified' | 'limited' | 'revoked' | 'unverified';
-export type ReporterType = 'journalist' | 'community';
-export type ReporterStatus = 'active' | 'watchlist' | 'suspended' | 'banned';
-export type CommunitySettings = {
-  communityReporterEnabled: boolean;
-  allowNewSubmissions: boolean;
-  allowMyStoriesPortal: boolean;
-  allowJournalistApplications: boolean;
-  safeModeManualReviewOnly: boolean;
-};
+const base = '/community-reporter';
 
-export interface JournalistApplication {
-  _id: string;
-  name: string;
-  email: string;
-  phone?: string;
-  city?: string;
-  state?: string;
-  country?: string;
-  reporterType: ReporterType;
-  verificationLevel: VerificationLevel;
-  status?: ReporterStatus;
-  languages?: string[];
-  interests?: string[];
-  heardAbout?: string;
-  ethicsStrikes?: number;
-  journalistCharterAccepted?: boolean;
-  charterAcceptedAt?: string | null;
-  organisationName?: string;
-  organisationType?: string;
-  positionTitle?: string;
-  beatsProfessional?: string[];
-  yearsExperience?: number;
-  websiteOrPortfolio?: string;
-  socialLinks?: { linkedin?: string; twitter?: string };
-  storyCount?: number;
-  verifiedBy?: string | null;
-  verifiedAt?: string | null;
-}
-
-export interface JournalistApplicationListResponse {
-  ok: boolean;
-  items: JournalistApplication[];
-  total?: number;
-}
-
-export async function listJournalistApplications(params: { status?: 'pending' | 'all' } = { status: 'pending' }) {
-  const res = await adminApi.get<JournalistApplicationListResponse>('/admin/community/journalist-applications', {
-    params: { status: params.status || 'pending' },
+export async function listJournalistApplications(page: number, role: unknown) {
+  requireDirectoryManager(role);
+  const limit = 25;
+  const data = envelope((await adminApi.get(`${base}/journalist-applications`, { params: { status: 'pending', page, limit } })).data, 'ok');
+  const total = counter(data.total);
+  assertContract(Array.isArray(data.items) && total !== null && data.page === page && data.limit === limit
+    && data.items.length <= limit && data.items.length <= total);
+  const items = data.items.map(value => {
+    const app = record(value);
+    return {
+      id: stableId(app._id, [app.id]), name: text(app.name), organization: text(app.organisationName),
+      position: text(app.positionTitle), city: text(app.city), state: text(app.state), country: text(app.country),
+      reporterType: oneOf(app.reporterType, ['community', 'journalist'] as const),
+      verificationLevel: oneOf(app.verificationLevel, verificationLevels), status: oneOf(app.status, standings),
+      ethicsStrikes: counter(app.ethicsStrikes),
+      beats: Array.isArray(app.beatsProfessional) ? app.beatsProfessional.filter((v): v is string => typeof v === 'string') : [],
+    };
   });
-  if (!res.data?.ok) throw new Error('Failed to load journalist applications');
-  return res.data;
+  assertContract(new Set(items.map(item => item.id)).size === items.length);
+  return { items, total, page, limit };
 }
 
-export async function verifyJournalist(reporterId: string) {
-  const res = await adminApi.post<{ ok: boolean }>(`/admin/community/journalists/${encodeURIComponent(reporterId)}/verify`);
-  if (!res.data?.ok) throw new Error('Failed to verify journalist');
-  return res.data;
+function moderationReceipt(value: unknown, id: string) {
+  const data = envelope(value, 'ok');
+  const lookup = record(data.lookup);
+  assertContract(lookup.kind === 'objectId' && lookup.identifier === id);
+  return data;
 }
 
-export async function rejectJournalist(reporterId: string) {
-  const res = await adminApi.post<{ ok: boolean }>(`/admin/community/journalists/${encodeURIComponent(reporterId)}/reject`);
-  if (!res.data?.ok) throw new Error('Failed to reject/downgrade journalist');
-  return res.data;
+export async function verifyJournalist(id: string, role: unknown) {
+  requireDirectoryManager(role);
+  const data = moderationReceipt((await adminApi.post(`${base}/journalist-applications/${stableId(id)}/verify`)).data, id);
+  const contact = record(data.contact);
+  assertContract(stableId(contact._id, [contact.id]) === id && contact.reporterType === 'journalist' && contact.verificationLevel === 'verified');
+  return 'Journalist verification flag saved. Account standing was not changed.';
 }
 
-// Update reporter status or verification level, optionally add ethics strike and note
-export async function updateReporterStatus(
-  reporterId: string,
-  payload: { status?: ReporterStatus | string; verificationLevel?: VerificationLevel | string; addStrike?: boolean; note?: string }
+export async function rejectJournalist(id: string, role: unknown) {
+  requireDirectoryManager(role);
+  // This canonical reject receipt contains lookup, not a contact. Unlike the other
+  // journalist route it retains the journalist type and does not add a strike.
+  const data = moderationReceipt((await adminApi.post(`${base}/journalist-applications/${stableId(id)}/reject`)).data, id);
+  if ('contact' in data) {
+    const contact = record(data.contact);
+    assertContract(stableId(contact._id, [contact.id]) === id && contact.reporterType === 'journalist' && contact.verificationLevel === 'revoked');
+  }
+  return 'Professional verification revoked. Classification remains journalist; no standing change or ethics strike.';
+}
+
+export async function setDirectoryVerification(
+  id: string, type: ReporterType, previous: VerificationLevel, next: 'pending' | 'verified' | 'revoked', role: unknown,
 ) {
-  const res = await adminApi.post<{ ok: boolean }>(
-    `/admin/community/reporters/${encodeURIComponent(reporterId)}/status`,
-    payload
-  );
-  if (!res.data?.ok) throw new Error('Failed to update reporter status');
-  return res.data;
+  requireDirectoryManager(role);
+  assertContract(oneOf(type, ['community', 'journalist']) && oneOf(previous, verificationLevels)
+    && oneOf(next, ['pending', 'verified', 'revoked']) && previous !== next);
+  if (type === 'journalist') {
+    if (next === 'verified') return verifyJournalist(id, role);
+    if (next === 'revoked') return rejectJournalist(id, role);
+  }
+  const data = moderationReceipt((await adminApi.post(`${base}/reporters/${stableId(id)}/status`, { verificationLevel: next })).data, id);
+  const contact = record(data.contact);
+  assertContract(stableId(contact._id, [contact.id]) === id && contact.verificationLevel === next && contact.reporterType === type);
+  return `Directory verification set to ${next}. Classification and account standing were not changed.`;
 }
 
-// Founder-only: fetch current community reporter feature toggles
-export async function fetchCommunitySettings(): Promise<CommunitySettings> {
-  const res = await adminApi.get<{ success?: boolean; ok?: boolean; settings: CommunitySettings }>(
-    '/api/admin/community/settings'
-  );
-  // Prefer res.data.settings as per spec
-  return res.data.settings;
+export async function setReporterStanding(id: string, previous: ReporterStanding, next: ReporterStanding, generation: number | null, role: unknown) {
+  requireDirectoryManager(role);
+  assertContract(oneOf(previous, standings) && oneOf(next, standings) && next !== previous);
+  const data = moderationReceipt((await adminApi.post(`${base}/reporters/${stableId(id)}/status`, { status: next })).data, id);
+  const contact = record(data.contact);
+  assertContract(stableId(contact._id, [contact.id]) === id && contact.status === next);
+  const version = counter(contact.portalAuthVersion);
+  // updateReporterStanding can update a legacy row without a stored generation.
+  // The endpoint does not return a count of revoked sessions or prove row cleanup.
+  return {
+    standing: next,
+    generationAdvanced: version !== null && generation !== null && counter(generation) !== null && version > generation,
+    // An active standing is not a promise that sign-in is enabled.
+    portalDisabled: contact.portalAccessEnabled === false,
+  };
 }
 
-// Founder-only: update community reporter feature toggles
-export async function updateCommunitySettings(patch: Partial<CommunitySettings>): Promise<CommunitySettings> {
-  const res = await adminApi.patch<{ success?: boolean; ok?: boolean; settings: CommunitySettings }>(
-    '/api/admin/community/settings',
-    patch
-  );
-  return res.data.settings;
+export async function addReporterStrike(id: string, previous: number, role: unknown) {
+  requireDirectoryManager(role);
+  assertContract(counter(previous) !== null);
+  const data = moderationReceipt((await adminApi.post(`${base}/reporters/${stableId(id)}/status`, { addStrike: true })).data, id);
+  const contact = record(data.contact);
+  assertContract(stableId(contact._id, [contact.id]) === id && counter(contact.ethicsStrikes) === previous + 1);
+  return 'One ethics strike added. Standing and professional verification were not changed.';
 }

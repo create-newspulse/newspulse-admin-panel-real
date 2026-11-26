@@ -1,6 +1,8 @@
 import axios, { type AxiosInstance } from 'axios';
 import { getAuthToken, setAuthToken } from './api';
 import { adminFetch, adminJson } from './http/adminFetch';
+import { rejectOtherReporterTransport } from './communityReporter/reporterTransport';
+import { checkResponse, checkSession, credentialWrite, sessionPhase, sessionStamp, stampRequest } from './adminSessionBoundary';
 
 function isAbsoluteUrl(value?: string) {
   return /^https?:\/\//i.test(String(value || ''));
@@ -20,7 +22,7 @@ export function getToken(): string | null {
   return getAuthToken();
 }
 
-let refreshInFlight: Promise<string | null> | null = null;
+let refreshInFlight: { stamp: string; result: Promise<string | null> } | null = null;
 const REFRESH_TOKEN_STORAGE_KEY = 'admin_refresh_token';
 
 function authRefreshUrl(): string {
@@ -68,17 +70,19 @@ function clearStoredAdminAuth(): void {
   try { localStorage.removeItem('adminToken'); } catch {}
 }
 
-async function refreshAdminSession(): Promise<string | null> {
-  if (!refreshInFlight) {
+function refreshAdminSession(stamp: string): Promise<string | null> {
+  if (refreshInFlight?.stamp !== stamp) {
     const refreshToken = getStoredRefreshToken();
-    refreshInFlight = axios.request({
-      url: authRefreshUrl(),
-      method: 'POST',
-      withCredentials: true,
-      timeout: 10_000,
-      headers: { Accept: 'application/json' },
-      data: refreshToken ? { refreshToken } : undefined,
-    }).then((response) => {
+    const result = credentialWrite(stamp, async () => {
+      const response = await axios.request({
+        url: authRefreshUrl(),
+        method: 'POST',
+        withCredentials: true,
+        timeout: 10_000,
+        headers: { Accept: 'application/json' },
+        data: refreshToken ? { refreshToken } : undefined,
+      });
+      checkSession(stamp);
       const token = extractToken(response?.data);
       const nextRefreshToken = extractRefreshToken(response?.data);
       if (!token) throw new Error('Refresh response did not include an access token');
@@ -86,10 +90,11 @@ async function refreshAdminSession(): Promise<string | null> {
       if (nextRefreshToken) setStoredRefreshToken(nextRefreshToken);
       return token;
     }).finally(() => {
-      refreshInFlight = null;
+      if (refreshInFlight?.stamp === stamp) refreshInFlight = null;
     });
+    refreshInFlight = { stamp, result };
   }
-  return refreshInFlight;
+  return refreshInFlight.result;
 }
 
 // Single axios client for admin requests.
@@ -100,6 +105,9 @@ export const adminApiClient: AxiosInstance = axios.create({
 });
 
 adminApiClient.interceptors.request.use((cfg) => {
+  stampRequest(cfg);
+  if (sessionPhase() !== 'open') throw new DOMException('Account transition in progress', 'AbortError');
+  rejectOtherReporterTransport(cfg.url || '');
   cfg.url = normalizeAdminClientPath(cfg.url);
   try {
     const token = getAuthToken();
@@ -123,10 +131,13 @@ adminApiClient.interceptors.request.use((cfg) => {
 });
 
 adminApiClient.interceptors.response.use(
-  (response) => response,
+  (response) => { checkResponse(response.config); return response; },
   async (error) => {
     const status = error?.response?.status;
     const config = error?.config || {};
+    checkResponse(config);
+    const stamp = config.npSessionStamp ?? sessionStamp();
+    if (sessionPhase(stamp) !== 'open') return Promise.reject(error);
     const originalUrl = config?.url || error?.response?.config?.url || '';
     const hasResponse = !!error?.response;
 
@@ -138,7 +149,8 @@ adminApiClient.interceptors.response.use(
 
     if (status === 401 && !config.__npRetriedAfterRefresh && !config.skipAuthRefresh) {
       try {
-        const refreshedToken = await refreshAdminSession();
+        const refreshedToken = await refreshAdminSession(stamp);
+        checkSession(stamp);
         config.__npRetriedAfterRefresh = true;
         config.headers = config.headers || {};
         if (refreshedToken) {
@@ -146,7 +158,8 @@ adminApiClient.interceptors.response.use(
         }
         config.withCredentials = true;
         return adminApiClient.request(config);
-      } catch (refreshError) {
+      } catch {
+        checkSession(stamp);
         clearStoredAdminAuth();
         try { if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('np:logout')); } catch {}
         try { (error as any).refreshAttempted = true; } catch {}

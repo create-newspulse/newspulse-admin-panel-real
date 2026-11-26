@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -40,6 +40,7 @@ function AuthState() {
     restoring: auth.isRestoring,
     authenticated: auth.isAuthenticated,
     role: auth.user?.role || null,
+    signout: auth.signoutState,
   })}</output></>;
 }
 
@@ -55,6 +56,7 @@ function currentState() {
 
 describe('AuthProvider session restoration', () => {
   beforeEach(() => {
+    vi.stubGlobal('navigator', { locks: { request: (_key: string, ...args: Array<(lock: object) => unknown>) => args.at(-1)!({}) } });
     localStorage.clear();
     vi.clearAllMocks();
     mocks.likelySession = false;
@@ -65,6 +67,7 @@ describe('AuthProvider session restoration', () => {
     localStorage.clear();
     sessionStorage.clear();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it.each(['founder', 'admin', 'editor'])('authenticates %s only after /me and clears local state on logout', async role => {
@@ -81,8 +84,11 @@ describe('AuthProvider session restoration', () => {
     localStorage.setItem('np:dpdp-founder-review:synthetic', 'synthetic-private-marker');
     sessionStorage.setItem('cr:synthetic:name', 'synthetic-private-marker');
     sessionStorage.setItem('np_admin_password_changed', 'true');
+    mocks.request.mockResolvedValueOnce({ status: 200, data: { ok: true } });
     fireEvent.click(screen.getByText('Logout'));
     await waitFor(() => expect(currentState()).toMatchObject({ authenticated: false, role: null }));
+    await waitFor(() => expect(mocks.request).toHaveBeenLastCalledWith(expect.objectContaining({ method: 'POST', url: '/admin-api/admin/logout', withCredentials: true })));
+    await waitFor(() => expect(currentState().signout).toBeNull());
     expect(['admin_token', 'admin_refresh_token', 'newsPulseAdminAuth'].every(key => localStorage.getItem(key) === null)).toBe(true);
     expect(mocks.setAuthToken).toHaveBeenLastCalledWith(null);
     expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
@@ -111,7 +117,9 @@ describe('AuthProvider session restoration', () => {
     renderAuth('/login');
     fireEvent.click(screen.getByText('Login'));
     await waitFor(() => expect(currentState().authenticated).toBe(true));
+    mocks.request.mockResolvedValueOnce({ status: 200, data: { ok: true } });
     fireEvent.click(screen.getByText('Logout'));
+    await waitFor(() => expect(currentState()).toMatchObject({ authenticated: false, signout: null }));
     mocks.request.mockRejectedValueOnce({ message: marker, response: { status: 500, data: { message: marker, details: marker } } });
     fireEvent.click(screen.getByText('Login'));
     await screen.findByText('Login failed. Please try again.');
@@ -163,5 +171,30 @@ describe('AuthProvider session restoration', () => {
     await waitFor(() => expect(currentState().resolved).toBe(true));
     expect(currentState()).toMatchObject({ authenticated: false, role: null });
     expect(mocks.get).not.toHaveBeenCalled();
+  });
+
+  it.each([['replacement', 'editor'], ['previous', 'founder'], ['', 'editor']])(
+    'rejects a missing or inconsistent authoritative actor (%s, %s)', async (id, role) => {
+      mocks.request.mockResolvedValueOnce({ data: { ok: true, user: { id: 'previous', role: 'editor' }, token: 'synthetic' } });
+      mocks.get.mockResolvedValueOnce({ data: { user: { id, role } } });
+      renderAuth('/login');
+      fireEvent.click(screen.getByText('Login'));
+      await waitFor(() => expect(mocks.get).toHaveBeenCalled());
+      expect(currentState()).toMatchObject({ authenticated: false, role: null });
+      expect(localStorage.getItem('admin_token')).toBeNull();
+    });
+
+  it('ignores an old /me completion during uncertain logout and stays locked on reload', async () => {
+    let reply!: (value: object) => void;
+    mocks.get.mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+    renderAuth('/');
+    await waitFor(() => expect(mocks.get).toHaveBeenCalled());
+    mocks.request.mockResolvedValueOnce({ status: 200, data: { ok: 'unknown' } });
+    fireEvent.click(screen.getByText('Logout'));
+    await waitFor(() => expect(currentState().signout).toBe('uncertain'));
+    await act(async () => { reply({ data: { user: { id: 'prior', role: 'founder' } } }); });
+    expect(currentState()).toMatchObject({ authenticated: false, role: null });
+    expect(localStorage.getItem('newsPulseAdminAuth')).toBeNull();
+    expect(mocks.request).toHaveBeenCalledTimes(1);
   });
 });

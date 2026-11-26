@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { setAuthToken } from '@/lib/api';
 import { adminApi } from '@/lib/adminApi';
@@ -10,6 +10,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { clearOwnerUnlockToken } from '@/lib/http';
 import { useOwnerKeyStore } from '@/lib/ownerKeyStore';
 import { useAuth as useLegacyAuth, useAuthZ } from '@/store/auth';
+import { boundaryKey, checkSession, credentialWrite, moveSession, serializeLogout, sessionPhase, sessionStamp, subscribeSession } from '@/lib/adminSessionBoundary';
 
 type User = { id: string; _id?: string; email: string; name?: string; role?: string; avatar?: string; bio?: string; [key: string]: any };
 
@@ -25,11 +26,14 @@ function normalizeAuthUser(raw: any, fallback?: Partial<User>): User {
   };
 }
 
-function authUserFromResponse(raw: any, fallback?: Partial<User>): User | null {
+function authUserFromResponse(raw: any): User | null {
   const source = raw?.user || raw?.admin || raw?.data?.user || raw?.data?.admin || raw?.data || raw;
   if (!source || typeof source !== 'object') return null;
-  if (!source.email && !source.role && !source.id && !source._id) return null;
-  return normalizeAuthUser(source, fallback);
+  if (raw?.ok === false || raw?.success === false || raw?.data?.ok === false || raw?.data?.success === false) return null;
+  const id = source.id ?? source._id;
+  if (typeof id !== 'string' || !id.trim() || (source.id != null && source._id != null && source.id !== source._id)
+    || typeof source.role !== 'string' || !source.role.trim()) return null;
+  return normalizeAuthUser(source);
 }
 
 export interface AuthContextValue {
@@ -41,12 +45,18 @@ export interface AuthContextValue {
   isReady: boolean; // localStorage hydration complete
   isRestoring: boolean; // true while calling session restore endpoint
   isSessionResolved: boolean; // initial session restore has completed or no session exists
-  restoreSession: (opts?: { force?: boolean; allowOnAuthPage?: boolean }) => Promise<void>;
+  restoreSession: (opts?: { force?: boolean; allowOnAuthPage?: boolean }) => Promise<boolean>;
   login: (email: string, password: string) => Promise<boolean>;
   logout: (reason?: string) => void;
+  signoutState: 'pending' | 'uncertain' | null;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
+const STORAGE_KEY = 'newsPulseAdminAuth';
+const AUTH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const SESSION_RESTORE_TIMEOUT_MS = 10_000;
+const SESSION_ENDPOINT = '/me';
+const LOGIN_PATH = `${ADMIN_API_BASE}/admin/login`;
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const queryClient = useQueryClient();
@@ -59,13 +69,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isRestoring, setIsRestoring] = useState(false);
   const [isSessionResolved, setIsSessionResolved] = useState(false);
   const [isSessionRejected, setIsSessionRejected] = useState(false);
+  const stamp = useSyncExternalStore(subscribeSession, sessionStamp, sessionStamp);
+  const phase = sessionPhase(stamp);
+  const verifiedStamp = useRef('');
+  const manualPending = useRef(false);
 
-  const STORAGE_KEY = 'newsPulseAdminAuth';
-  const AUTH_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24h
-  const SESSION_RESTORE_TIMEOUT_MS = 10_000;
   const bootstrapStartedAtRef = useRef(typeof performance !== 'undefined' ? performance.now() : 0);
   // Resolve relative to admin base; avoid double /api/admin
-  const SESSION_ENDPOINT = '/me';
 
   // Consider cookie-session success (no token) as authenticated if we have user
   // Auth considered valid if we have a token OR a likely restorable cookie-session.
@@ -73,7 +83,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const likelySession = hasLikelyAdminSession();
   // A /me rejection is authoritative. A stale cookie may remain browser-visible
   // after the backend has rejected it, so it must not keep the shell pending.
-  const isAuthenticated = !isSessionRejected && (!!token || likelySession || !!user?.role);
+  const isAuthenticated = phase === 'open' && !isSessionRejected && (!!token || likelySession || !!user?.role);
   const role = (user?.role || '').toLowerCase();
   const isFounder = role === 'founder';
 
@@ -81,7 +91,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return location.pathname === p || location.pathname.startsWith(`${p}/`);
   });
 
-  const clearAuthSession = useCallback(() => {
+  const clearTab = useCallback(() => {
     queryClient.clear();
     clearOwnerUnlockToken();
     useOwnerKeyStore.getState().lock();
@@ -90,10 +100,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     useAuthZ.getState().setToken(null);
     clearAdminEffectiveAccessCache();
     clearAdminFeatureVisibilityCache();
-    setAuthToken(null);
+    verifiedStamp.current = '';
     setTokenState(null);
     setUser(null);
     setIsSessionRejected(true);
+    try {
+      Object.keys(sessionStorage).filter(key => key.startsWith('cr:') || key === 'np_admin_password_changed').forEach(key => sessionStorage.removeItem(key));
+    } catch { /* storage may be disabled */ }
+  }, [queryClient]);
+
+  const clearAuthSession = useCallback(() => {
+    clearTab();
+    setAuthToken(null);
     try { localStorage.removeItem(STORAGE_KEY); } catch {}
     try { localStorage.removeItem('admin_token'); } catch {}
     try { localStorage.removeItem('admin_refresh_token'); } catch {}
@@ -103,9 +121,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try { localStorage.removeItem('adminToken'); } catch {}
     try {
       Object.keys(localStorage).filter(key => key.startsWith('np:dpdp-founder-review:')).forEach(key => localStorage.removeItem(key));
-      Object.keys(sessionStorage).filter(key => key.startsWith('cr:') || key === 'np_admin_password_changed').forEach(key => sessionStorage.removeItem(key));
     } catch {}
-  }, [queryClient]);
+  }, [clearTab]);
 
   // Dev-only logging to debug role-gating issues
   useEffect(() => {
@@ -117,12 +134,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Per Vercel contract: use the proxy base and hit POST ${ADMIN_API_BASE}/admin/login
   // so the rewrite can forward to backend /api/admin/login.
-  const LOGIN_PATH = `${ADMIN_API_BASE}/admin/login`;
 
   const login = useCallback(async (email: string, password: string): Promise<boolean> => {
+    if (manualPending.current || ['logout', 'uncertain'].includes(sessionPhase())) return false;
+    if (verifiedStamp.current === sessionStamp() && user?.role) throw new Error('Sign out of the current account first.');
+    const ticket = moveSession('login');
+    if (sessionPhase(ticket) !== 'login') throw new Error('Secure sign-in is unavailable.');
     setIsLoading(true);
+    setIsRestoring(false);
     setIsSessionResolved(false);
     clearAuthSession();
+    let completedStamp = '';
     const trimmedEmail = email.trim();
     if (import.meta.env.DEV) {
       console.log('[Auth] login request', {
@@ -131,95 +153,44 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       });
     }
     try {
-      const res = await adminApi.request({
-        url: LOGIN_PATH,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        // Send a JSON object with the expected body keys.
-        data: { email: trimmedEmail, password },
-        withCredentials: true,
-      });
-      const data = res.data ?? {};
-      const successFlag =
-        data.ok === true ||
-        data.success === true ||
-        !!data.user ||
-        !!data.token ||
-        !!data.accessToken;
-
-      if (!successFlag) {
-        if (import.meta.env.DEV) console.warn('[Auth] unexpected login response shape');
-        return false;
-      }
-
-      const tokenVal = data.token || data.accessToken || null;
-      const refreshTokenVal = data.refreshToken || data.data?.refreshToken || null;
-      if (tokenVal) {
-        const normalized = String(tokenVal).replace(/^Bearer\s+/i, '');
-        setAuthToken(normalized);
-        setTokenState(normalized);
-        // Single source of truth
-        try { localStorage.setItem('admin_token', normalized); } catch {}
-      } else {
-        setAuthToken(null);
-        setTokenState(null);
-        try { localStorage.removeItem('admin_token'); } catch {}
-      }
-      if (refreshTokenVal) {
-        try { localStorage.setItem('admin_refresh_token', String(refreshTokenVal).replace(/^Bearer\s+/i, '')); } catch {}
-      } else {
-        try { localStorage.removeItem('admin_refresh_token'); } catch {}
-      }
-
-      const u = authUserFromResponse(data) || {
-        id: data.id,
-        email: data.email,
-        role: data.role,
-        name: data.name,
-      };
-      const normalizedUser = normalizeAuthUser(u);
-      clearAdminEffectiveAccessCache();
-      clearAdminFeatureVisibilityCache();
-      setUser({ ...normalizedUser, role: '' });
-
-      // Persist minimal auth info
-      try {
-        const persistPayload = { ts: Date.now() };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(persistPayload));
-        if (import.meta.env.DEV) console.debug('[Auth] persistence write');
-      } catch { /* ignore quota errors */ }
-      if (import.meta.env.DEV) console.log('[Auth] login success');
-
-      // After login, immediately refetch /me to get the authoritative role/profile.
-      // This must work even if we're currently on /login (cookie-based auth).
-      try {
+      return await credentialWrite(ticket, async () => {
+        const res = await adminApi.request({
+          url: LOGIN_PATH, method: 'POST', headers: { 'Content-Type': 'application/json' },
+          data: { email: trimmedEmail, password }, withCredentials: true, timeout: SESSION_RESTORE_TIMEOUT_MS,
+        });
+        checkSession(ticket);
+        const data = res.data ?? {};
+        const issued = authUserFromResponse(data);
+        if (!issued) return false;
+        const tokenVal = data.token || data.accessToken;
+        const refreshTokenVal = data.refreshToken || data.data?.refreshToken;
+        const normalized = typeof tokenVal === 'string' ? tokenVal.replace(/^Bearer\s+/i, '') : null;
         const me = await adminApi.get(SESSION_ENDPOINT, {
           withCredentials: true,
+          ...(normalized ? { headers: { Authorization: `Bearer ${normalized}` } } : {}),
+          timeout: SESSION_RESTORE_TIMEOUT_MS,
           // @ts-expect-error custom flag (suppresses noisy DEV logging)
           skipErrorLog: true,
         });
         const rawMe = me.data || {};
-        const refreshed = authUserFromResponse(rawMe, normalizedUser);
-        if (refreshed && refreshed.role) {
-          clearAdminEffectiveAccessCache();
-          clearAdminFeatureVisibilityCache();
-          setIsSessionRejected(false);
-          setUser(refreshed);
-          try {
-            const persistPayload = { ts: Date.now() };
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(persistPayload));
-          } catch {}
-        } else {
-          clearAuthSession();
-          return false;
-        }
-      } catch {
-        clearAuthSession();
-        return false;
-      }
-
-      return true;
+        checkSession(ticket);
+        const refreshed = authUserFromResponse(rawMe);
+        if (!refreshed || issued.id !== refreshed.id || issued.role !== refreshed.role) return false;
+        setAuthToken(normalized);
+        setTokenState(normalized);
+        if (normalized) localStorage.setItem('admin_token', normalized);
+        if (typeof refreshTokenVal === 'string') localStorage.setItem('admin_refresh_token', refreshTokenVal.replace(/^Bearer\s+/i, ''));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({ ts: Date.now() }));
+        clearAdminEffectiveAccessCache();
+        clearAdminFeatureVisibilityCache();
+        completedStamp = verifiedStamp.current = moveSession('open');
+        if (sessionPhase(completedStamp) !== 'open') { clearAuthSession(); return false; }
+        setIsSessionRejected(false);
+        setUser(refreshed);
+        return true;
+      });
     } catch (err: any) {
+      if (ticket !== sessionStamp()) return false;
       const status = err?.response?.status;
       const offline =
         err?.isOffline === true ||
@@ -259,24 +230,57 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       throw e;
     } finally {
-      setIsLoading(false);
-      setIsSessionResolved(true);
+      if (ticket === sessionStamp()) {
+        clearAuthSession();
+        moveSession('signed-out');
+        setIsLoading(false);
+        setIsSessionResolved(true);
+      } else if (completedStamp === sessionStamp()) {
+        setIsLoading(false);
+        setIsSessionResolved(true);
+      }
     }
-  }, [clearAuthSession]);
+  }, [clearAuthSession, user?.role]);
 
-  const logout = useCallback((reason?: string) => {
+  const rejectSession = useCallback(() => {
+    moveSession('signed-out');
     clearAuthSession();
-    if (import.meta.env.DEV) console.debug('[Auth] logout cleared storage', { reason: reason || 'manual' });
-    // Per spec: no hard reload redirects; keep /login public and don't redirect to itself.
-    if (location.pathname !== '/login') {
-      try { navigate('/login', { replace: true }); } catch {}
-    }
-  }, [clearAuthSession, location.pathname, navigate]);
+    setIsLoading(false);
+    setIsRestoring(false);
+    setIsSessionResolved(true);
+    navigate('/login', { replace: true });
+  }, [clearAuthSession, navigate]);
+
+  const logout = useCallback(async () => {
+    if (manualPending.current) return;
+    manualPending.current = true;
+    let originalBearer = token;
+    try { originalBearer = localStorage.getItem('admin_token') || token; } catch { /* cookie-only sign-out is supported */ }
+    const ticket = moveSession('logout');
+    clearAuthSession();
+    setIsLoading(false);
+    setIsRestoring(false);
+    setIsSessionResolved(true);
+    navigate('/login', { replace: true });
+    try {
+      await serializeLogout(ticket, async useBearer => {
+        const receipt = await adminApi.request({
+          method: 'POST', url: `${ADMIN_API_BASE}/admin/logout`, withCredentials: true, timeout: SESSION_RESTORE_TIMEOUT_MS,
+          headers: useBearer && originalBearer ? { Authorization: `Bearer ${originalBearer}` } : {},
+        });
+        if (receipt.status !== 200 || receipt.data?.ok !== true || receipt.data?.success === false) throw new Error('Unconfirmed logout');
+      });
+      if (ticket === sessionStamp()) moveSession('signed-out');
+    } catch {
+      if (ticket === sessionStamp()) moveSession('uncertain');
+    } finally { manualPending.current = false; }
+  }, [clearAuthSession, navigate, token]);
 
   // Hydrate from localStorage once on mount
   useEffect(() => {
     if (import.meta.env.DEV) console.debug('[Auth] hydration start');
     try {
+      if (sessionPhase() !== 'open') { setIsSessionResolved(true); return; }
       // Single source of truth: admin_token
       // Migration: if admin_token missing, adopt from legacy keys once.
       try {
@@ -341,6 +345,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Keep admin_token in sync with in-memory token.
   useEffect(() => {
     if (!isReady) return;
+    if (sessionPhase() !== 'open') return;
     try {
       if (token && String(token).trim()) {
         const normalized = String(token).replace(/^Bearer\s+/i, '');
@@ -361,7 +366,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     function onLogout() {
       // Clear local state + storage; then route to /login (unless already there)
-      logout('401');
+      if (sessionPhase() === 'open') rejectSession();
     }
     function onForbidden() {
       // Only route if currently authenticated; otherwise let ProtectedRoute handle
@@ -378,26 +383,44 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
     return () => {};
-  }, [isAuthenticated, navigate, logout]);
+  }, [isAuthenticated, navigate, rejectSession]);
+
+  useEffect(() => {
+    const otherTab = (event: StorageEvent) => {
+      if (event.key !== boundaryKey || event.newValue !== sessionStamp()) return;
+      if (sessionPhase() === 'open') { window.location.reload(); return; }
+      clearTab();
+      setIsLoading(false);
+      setIsRestoring(false);
+      setIsSessionResolved(true);
+      navigate('/login', { replace: true });
+    };
+    const resume = (event: PageTransitionEvent) => { if (event.persisted) window.location.reload(); };
+    window.addEventListener('storage', otherTab);
+    window.addEventListener('pageshow', resume);
+    return () => { window.removeEventListener('storage', otherTab); window.removeEventListener('pageshow', resume); };
+  }, [clearTab, navigate]);
 
   // Track attempted restore to prevent loops
   const restoreAttemptedRef = useRef(false);
 
   const restoreSession = useCallback(async (opts?: { force?: boolean; allowOnAuthPage?: boolean }) => {
+    const ticket = sessionStamp();
+    if (sessionPhase(ticket) !== 'open') { setIsSessionResolved(true); return false; }
     // Skip if already restoring or already attempted with a fully hydrated user profile.
     // NOTE: A token alone is NOT enough for role-gated routes; we must fetch /me to get role.
     const hasFullAuth = !!(user && String(user.role || '').trim());
     const allowOnAuthPage = opts?.allowOnAuthPage === true;
-    if (isAuthPage && !allowOnAuthPage) return;
+    if (isAuthPage && !allowOnAuthPage) return false;
     // Don't probe /me unless we have some reason to believe a session exists.
-    if (!token && !hasLikelyAdminSession()) {
+    if (!token && !hasLikelyAdminSession() && !allowOnAuthPage) {
       setIsSessionResolved(true);
-      return;
+      return false;
     }
-    if (isRestoring) return;
+    if (isRestoring) return false;
     if (!opts?.force && (restoreAttemptedRef.current || hasFullAuth)) {
       setIsSessionResolved(true);
-      return;
+      return hasFullAuth && verifiedStamp.current === ticket;
     }
     restoreAttemptedRef.current = true;
     setIsSessionResolved(false);
@@ -417,11 +440,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         durationMs: Math.round((typeof performance !== 'undefined' ? performance.now() : 0) - restoreStartedAt),
       });
       const raw = res.data || {};
+      if (sessionStamp() !== ticket) return false;
       const restored = authUserFromResponse(raw);
-      if (restored && restored.role) {
+      if (restored && restored.role && (!hasFullAuth || !user || (restored.id === user.id && restored.role === user.role))) {
         clearAdminEffectiveAccessCache();
         clearAdminFeatureVisibilityCache();
         setIsSessionRejected(false);
+        verifiedStamp.current = ticket;
         setUser(restored);
         try {
           const persistPayload = { ts: Date.now() };
@@ -437,6 +462,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         outcome = 'invalid-response';
       }
     } catch (e:any) {
+      if (sessionStamp() !== ticket) return false;
       const st = e?.response?.status;
       const offline = e?.isOffline === true || e?.code === 'BACKEND_OFFLINE' || e?.code === 'NP_BACKEND_OFFLINE';
       // Treat 404 as non-fatal (no profile) and avoid noisy warning
@@ -455,15 +481,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         outcome = 'request-failure';
       }
     } finally {
-      setIsRestoring(false);
-      setIsSessionResolved(true);
+      if (sessionStamp() === ticket) {
+        if (outcome !== 'authenticated') moveSession('signed-out');
+        setIsRestoring(false);
+        setIsSessionResolved(true);
+      }
       if (import.meta.env.DEV) console.debug('[Auth] session resolved', {
         outcome,
         durationMs: Math.round((typeof performance !== 'undefined' ? performance.now() : 0) - restoreStartedAt),
         bootstrapElapsedMs: Math.round((typeof performance !== 'undefined' ? performance.now() : 0) - bootstrapStartedAtRef.current),
       });
     }
-  }, [clearAuthSession, token, user, isRestoring, isAuthPage, SESSION_RESTORE_TIMEOUT_MS]);
+    return outcome === 'authenticated' && sessionStamp() === ticket;
+  }, [clearAuthSession, token, user, isRestoring, isAuthPage]);
 
   // Trigger restore after hydration if we are missing profile/role (token alone is not enough for role-gated routes)
   useEffect(() => {
@@ -476,10 +506,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [isReady, user, restoreSession, isAuthPage]);
 
   const value: AuthContextValue = {
-    user,
-    token,
+    user: phase === 'open' && verifiedStamp.current === stamp ? user : null,
+    token: phase === 'open' ? token : null,
     isAuthenticated,
-    isFounder,
+    isFounder: isAuthenticated && verifiedStamp.current === stamp && isFounder,
     isLoading,
     isReady,
     isRestoring,
@@ -487,6 +517,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     restoreSession,
     login,
     logout,
+    signoutState: phase === 'logout' ? (manualPending.current ? 'pending' : 'uncertain') : phase === 'uncertain' ? 'uncertain' : null,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

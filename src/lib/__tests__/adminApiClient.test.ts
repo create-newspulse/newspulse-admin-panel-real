@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => {
   const state: any = {
@@ -54,6 +54,7 @@ vi.mock('@/lib/http/adminFetch', () => ({
 
 import { adminApiClient } from '@/lib/adminApiClient';
 import { restoreArticle } from '@/lib/api/articles';
+import { moveSession } from '@/lib/adminSessionBoundary';
 
 function axiosError(status: number, message = 'Request failed') {
   const error: any = new Error(message);
@@ -62,6 +63,7 @@ function axiosError(status: number, message = 'Request failed') {
 }
 
 beforeEach(() => {
+  vi.stubGlobal('navigator', { locks: { request: (_key: string, action: () => unknown) => action() } });
   mocks.dispatch.mockReset();
   mocks.refreshRequest.mockReset();
   mocks.getAuthToken.mockReset();
@@ -74,6 +76,7 @@ beforeEach(() => {
   mocks.client.delete.mockClear();
   localStorage.clear();
 });
+afterEach(() => vi.unstubAllGlobals());
 
 describe('adminApiClient authentication', () => {
   it('does not refresh and replay a rejected Restore mutation', async () => {
@@ -196,5 +199,21 @@ describe('adminApiClient authentication', () => {
     } finally {
       window.removeEventListener('np:logout', logoutListener);
     }
+  });
+
+  it.each(['success', 'failure'])('discards a delayed refresh %s after an account change', async outcome => {
+    let finish!: () => void;
+    mocks.dispatch.mockRejectedValueOnce(axiosError(401));
+    mocks.refreshRequest.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'success' ? resolve({ data: { token: 'previous-token' } }) : reject(axiosError(401));
+    }));
+    const req = adminApiClient.get('seo/audit/history');
+    await vi.waitFor(() => expect(mocks.refreshRequest).toHaveBeenCalled());
+    moveSession('signed-out');
+    moveSession('open');
+    finish();
+    await expect(req).rejects.toMatchObject({ name: 'AbortError' });
+    expect(mocks.setAuthToken).not.toHaveBeenCalled();
+    expect(mocks.dispatch).toHaveBeenCalledTimes(1);
   });
 });

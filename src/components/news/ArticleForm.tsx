@@ -1970,8 +1970,13 @@ export const ArticleForm: React.FC<ArticleFormProps> = ({
     setSlugCheck({ status: 'checking', checkedSlug: s });
 
     try {
-      const res = await checkSlugAvailability({ slug: s, excludeId: effectiveId || undefined });
-      if (slugCheckSeqRef.current !== seq) return false;
+      const editions = effectiveId && editorialAccess.canManageNews ? await loadVerifiedEditions() : null;
+      const selected = editions?.rows.find(row => row.lang === language);
+      if (editions && !selected) throw new ArticleEditionIdentityError(UNVERIFIED_EDITION_MESSAGE);
+      const res = await checkSlugAvailability({ slug: s, excludeId: selected ? articleCmsId(selected) : undefined,
+        edition: selected, language, canonicalSourceId: editions?.canonicalSourceId });
+      if (slugCheckSeqRef.current !== seq || liveEditionAnchorRef.current !== editionAnchorId ||
+          currentSnapshotRef.current.language !== language || currentSnapshotRef.current.slug.trim() !== s) return false;
 
       if (res.available) {
         setSlugCheck({ status: 'available', checkedSlug: s });
@@ -1986,14 +1991,13 @@ export const ArticleForm: React.FC<ArticleFormProps> = ({
       });
       return false;
     } catch (err: any) {
-      if (slugCheckSeqRef.current !== seq) return false;
-      const n = normalizeError(err, 'Failed to check slug');
-      // If backend doesn't support slug-check endpoint (404), treat as "no validation available"
-      // and do not show a red error under Slug.
-      if (n.status === 404) {
-        setSlugCheck({ status: 'idle' });
-        return true;
+      if (slugCheckSeqRef.current !== seq || liveEditionAnchorRef.current !== editionAnchorId ||
+          currentSnapshotRef.current.language !== language) return false;
+      if (err instanceof ArticleEditionIdentityError) {
+        setLifecycleMessage(err.message);
+        setNeedsLatestRefresh(true);
       }
+      const n = normalizeError(err, 'Failed to check slug');
       setSlugCheck({ status: 'error', checkedSlug: s, message: n.message, suggestions: buildSlugSuggestions(s, 3) });
       return false;
     }
@@ -3271,20 +3275,21 @@ export const ArticleForm: React.FC<ArticleFormProps> = ({
     // Client-side slug fix-up before publish
     const fixed = ensureValidSlug(slug, title);
     if (fixed && fixed !== slug) {
+      if (effectiveId) {
+        toast.error('Review the saved slug before publishing. The existing URL was not changed.');
+        publishFlowInFlightRef.current = false;
+        return;
+      }
       setSlug(fixed);
       setAutoSlug(false);
     }
 
     // Slug uniqueness gate (final check before publish)
     if (fixed) {
-      const alreadyChecked = slugCheck.checkedSlug === fixed && (slugCheck.status === 'available');
-      if (!alreadyChecked) {
-        const ok = await runSlugAvailabilityCheck(fixed);
-        if (!ok) {
-          toast.error('Slug already exists. Please choose a unique slug.');
-          publishFlowInFlightRef.current = false;
-          return;
-        }
+      if (!await runSlugAvailabilityCheck(fixed)) {
+        toast.error('Slug unavailable or ownership not confirmed. Publication was not attempted.');
+        publishFlowInFlightRef.current = false;
+        return;
       }
     }
 
@@ -3366,6 +3371,10 @@ export const ArticleForm: React.FC<ArticleFormProps> = ({
                 onBlur={() => {
                   const fixed = ensureValidSlug(slug, title);
                   if (fixed && fixed !== slug) {
+                    if (effectiveId) {
+                      setSlugCheck({ status: 'error', checkedSlug: slug, message: 'Review the saved slug. The existing URL was not changed.' });
+                      return;
+                    }
                     setSlug(fixed);
                     setAutoSlug(false);
                     void runSlugAvailabilityCheck(fixed);
@@ -3380,7 +3389,7 @@ export const ArticleForm: React.FC<ArticleFormProps> = ({
                 <div className="text-slate-600">Preview: /story/{ensureValidSlug(slug, title) || '<slug>'}</div>
                 {slugCheck.status === 'checking' && <span className="text-slate-600">Checking…</span>}
                 {slugCheck.status === 'available' && <span className="text-green-700">✅ Slug available</span>}
-                {slugCheck.status === 'taken' && <span className="text-red-600">Slug already exists</span>}
+                {slugCheck.status === 'taken' && <span className="text-red-600">{slugCheck.message || 'Slug already exists'}</span>}
                 {slugCheck.status === 'error' && <span className="text-amber-700">{slugCheck.message || 'Could not verify slug availability'}</span>}
               </div>
 

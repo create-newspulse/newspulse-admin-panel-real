@@ -1,5 +1,6 @@
 import { getAuthToken, hasLikelyAdminSession } from '@/lib/api';
 import { safeErrorMessage } from '@/lib/error';
+import { rejectOtherReporterTransport } from '@/lib/communityReporter/reporterTransport';
 
 function stripTrailingSlashes(s: string): string {
   return (s || '').replace(/\/+$/, '');
@@ -227,7 +228,12 @@ function notifyBackendOfflineOnce() {
   }
 }
 
+import { checkSession, sessionPhase, sessionStamp } from '../adminSessionBoundary';
+
+let authBlockStamp = '';
 export async function adminFetch(path: string, init: AdminFetchOptions = {}): Promise<Response> {
+  const stamp = sessionStamp();
+  rejectOtherReporterTransport(path);
   const normalizedPath = adminApiPath(path);
 
   const isPublicProxyEndpoint = (() => {
@@ -238,6 +244,7 @@ export async function adminFetch(path: string, init: AdminFetchOptions = {}): Pr
       return false;
     }
   })();
+  if (!isPublicProxyEndpoint && sessionPhase(stamp) !== 'open') throw new DOMException('Account transition in progress', 'AbortError');
 
   // In production, always treat '/admin-api/*' as a SAME-ORIGIN proxy call.
   // This prevents accidental cross-origin calls (e.g., to Render) when an env var sets
@@ -264,7 +271,7 @@ export async function adminFetch(path: string, init: AdminFetchOptions = {}): Pr
 
   // Short-circuit repeated calls while we are actively logging out.
   const now0 = Date.now();
-  if (authBlockedUntil > now0) {
+  if (authBlockStamp === stamp && authBlockedUntil > now0) {
     throw new AdminApiError('Not authenticated', { status: 401, url, body: { blocked: true } });
   }
   if (netBlockedUntil > now0) {
@@ -292,6 +299,7 @@ export async function adminFetch(path: string, init: AdminFetchOptions = {}): Pr
   // (Cookie-only auth is not relied on in this admin panel build.)
   // Note: adminFetch always targets the backend's `/admin/*` routes.
   if (!isPublicProxyEndpoint && !token && !hasLikelyAdminSession()) {
+    authBlockStamp = stamp;
     authBlockedUntil = Date.now() + AUTH_BLOCK_MS;
     throw new AdminApiError('Not authenticated', { status: 401, url, body: { missingToken: true } });
   }
@@ -325,6 +333,7 @@ export async function adminFetch(path: string, init: AdminFetchOptions = {}): Pr
     // Reset banner cooldown once we successfully reach the backend again.
     lastOfflineBannerAt = 0;
   } catch (e: any) {
+    checkSession(stamp);
     if (init.signal?.aborted || e?.name === 'AbortError') throw e;
 
     // Helpful debug in production: shows what URL/method fetch attempted.
@@ -387,6 +396,7 @@ export async function adminFetch(path: string, init: AdminFetchOptions = {}): Pr
     if (e instanceof AdminApiError) throw e;
   }
 
+  checkSession(stamp);
   // Align with existing global behaviors
   try {
     const shouldLogout = (() => {
@@ -421,7 +431,11 @@ export async function adminFetch(path: string, init: AdminFetchOptions = {}): Pr
       } catch {}
     }
 
-    if (res.status === 401 && typeof window !== 'undefined' && shouldLogout) {
+    const wrongCurrentPassword = res.status === 401 && normalizedPath.endsWith('/account/change-password') &&
+      (await res.clone().json().catch(() => null))?.code === 'INVALID_CURRENT_PASSWORD';
+    checkSession(stamp);
+    if (res.status === 401 && typeof window !== 'undefined' && shouldLogout && !wrongCurrentPassword) {
+      authBlockStamp = stamp;
       authBlockedUntil = Date.now() + AUTH_BLOCK_MS;
       try {
         localStorage.removeItem('admin_token');
@@ -452,6 +466,7 @@ export async function adminFetch(path: string, init: AdminFetchOptions = {}): Pr
 }
 
 export async function adminJson<T = any>(path: string, init: AdminFetchOptions = {}): Promise<T> {
+  const stamp = sessionStamp();
   const res = await adminFetch(path, init);
   if (res.status === 204) return {} as any;
 
@@ -471,7 +486,9 @@ export async function adminJson<T = any>(path: string, init: AdminFetchOptions =
     const text = await res.text().catch(() => '');
     return (text as any) as T;
   }
-  return (await res.json()) as T;
+  const data = await res.json();
+  checkSession(stamp);
+  return data as T;
 }
 
 export async function adminPost<T = any>(path: string, json?: unknown, init: AdminFetchOptions = {}): Promise<T> {

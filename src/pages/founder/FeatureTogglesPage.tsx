@@ -1,17 +1,30 @@
 import { useEffect, useState } from 'react';
 import toast from 'react-hot-toast';
 import FounderRoute from '@/components/FounderRoute';
+import { useAuth } from '@/context/AuthContext';
+import { isReporterContractReady, reporterIsFounder } from '@/lib/communityReporter/phase5Contract';
 import { getCommunityReporterSettings, updateCommunityReporterSettings } from '@/lib/api/communityReporterSettings';
+import { allowedOperation } from '../../../scripts/reporterRoutes.mjs';
 
 export default function FeatureTogglesPage() {
   return (
     <FounderRoute>
-      <FeatureTogglesInner />
+      <MyStoriesAvailability />
     </FounderRoute>
   );
 }
 
-function FeatureTogglesInner() {
+export function MyStoriesAvailability() {
+  if (!allowedOperation('GET', '/admin/community/settings/community-reporter')) return (
+    <section><h2 className="text-lg font-semibold">Stored My Stories availability</h2>
+      <p role="status">Unavailable: the verified Reporter API cannot read or change the stored My Stories setting.</p></section>
+  );
+  return <StoredMyStoriesSetting />;
+}
+
+function StoredMyStoriesSetting() {
+  const { user } = useAuth();
+  const canWrite = reporterIsFounder(user?.role) && isReporterContractReady();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -36,16 +49,14 @@ function FeatureTogglesInner() {
   }, [reload]);
 
   const onToggle = async (next: boolean) => {
-    if (saving) return;
-    const prev = settings.myStoriesEnabled;
-    setSettings({ myStoriesEnabled: next });
+    if (!canWrite || saving || loading || error) return;
     setSaving(true);
     try {
-      const s = await updateCommunityReporterSettings({ myStoriesEnabled: next });
+      const s = await updateCommunityReporterSettings({ myStoriesEnabled: next }, user?.role);
       setSettings({ myStoriesEnabled: !!s.myStoriesEnabled });
       toast.success('Settings saved');
     } catch (e: any) {
-      setSettings({ myStoriesEnabled: prev });
+      setError('Availability could not be confirmed. Reload before changing it again.');
       toast.error(e?.message || 'Failed to update settings');
     } finally {
       setSaving(false);
@@ -55,7 +66,7 @@ function FeatureTogglesInner() {
   return (
     <div className="space-y-6">
       {/* Breadcrumb is handled globally by <Breadcrumbs /> */}
-      <h1 className="text-2xl font-bold">Feature Toggles – Community Reporter</h1>
+      <h2 className="text-lg font-semibold">Stored My Stories availability</h2>
       {error && (
         <div className="p-4 border rounded border-red-300 text-red-700 flex items-center justify-between">
           <span>{error}</span>
@@ -69,8 +80,8 @@ function FeatureTogglesInner() {
             <div>
               <div className="font-semibold">My Community Stories (Reporter Portal)</div>
               <div className="text-sm text-slate-600 dark:text-slate-300 mt-1">
-                Controls the My Community Stories page and link on the public site.
-                When OFF, reporters can still submit stories but cannot see the My Stories dashboard.
+                This is the saved My Stories setting, not a live availability check.
+                It does not override the Founder’s Reporter Portal switch.
               </div>
             </div>
             <label className="inline-flex items-center gap-2">
@@ -78,7 +89,7 @@ function FeatureTogglesInner() {
                 type="checkbox"
                 checked={!!settings.myStoriesEnabled}
                 onChange={(e) => onToggle(e.target.checked)}
-                disabled={saving}
+                disabled={!canWrite || saving}
               />
               <span className="text-sm">{settings.myStoriesEnabled ? 'ON' : 'OFF'}</span>
             </label>

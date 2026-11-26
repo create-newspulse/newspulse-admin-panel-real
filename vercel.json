@@ -13,8 +13,20 @@
       "destination": "/api/admin/analytics/report"
     },
     {
-      "source": "/admin-api/:path*",
+      "source": "/admin-api/:path((?:(?:api|admin|public|founder|settings)/)*(?!(?:api|admin|public|founder|settings|admin-api|admin-proxy|community|community-reporter|reporter-runtime|reporter-portal|reporter-auth|reporter-directory|journalists|feature-toggles)(?:/|$))[a-z0-9_-]+(?:/(?!\\.{1,2}(?:/|$))(?:(?!%(?:2[eEfF]|5[cC]|25))[^/\\\\?#])+)*/?)",
       "destination": "https://newspulse-backend-real.onrender.com/api/:path*"
+    },
+    {
+      "source": "/admin-api/:path((?:(?:api|admin|public|founder|settings)/)*(?:api|admin|public|founder|settings))",
+      "destination": "https://newspulse-backend-real.onrender.com/api/:path"
+    },
+    {
+      "source": "/admin-api/:path*",
+      "destination": "/api/reporter-closed"
+    },
+    {
+      "source": "/api/reporter-runtime/:path*",
+      "destination": "/api/reporter-closed"
     },
     {
       "source": "/(.*)",

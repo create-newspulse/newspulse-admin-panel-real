@@ -8,7 +8,7 @@ export default function CommunitySettings() {
     (prev, part) => ({ ...prev, community: part }) as SiteSettings
   );
 
-  const onToggle = (key: 'reporterPortalEnabled' | 'commentsEnabled') => (e: React.ChangeEvent<HTMLInputElement>) => {
+  const onToggle = (key: 'commentsEnabled') => (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!state) return;
     setState({ ...state, [key]: e.target.checked } as any);
   };
@@ -25,10 +25,7 @@ export default function CommunitySettings() {
           <div className="text-slate-600">Loading…</div>
         ) : (
           <form className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <label className="flex items-center gap-2">
-              <input type="checkbox" checked={state.reporterPortalEnabled} onChange={onToggle('reporterPortalEnabled')} />
-              <span>Enable Reporter Portal</span>
-            </label>
+            <a href="/founder/feature-toggles" className="underline">Reporter Portal availability is controlled in Founder feature toggles.</a>
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={state.commentsEnabled} onChange={onToggle('commentsEnabled')} />
               <span>Enable Comments</span>

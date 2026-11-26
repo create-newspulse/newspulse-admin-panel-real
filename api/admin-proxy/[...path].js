@@ -6,6 +6,7 @@
 import { jwtVerify } from 'jose';
 import Busboy from 'busboy';
 import crypto from 'crypto';
+import { reporterNamespace } from '../../scripts/reporterRoutes.mjs';
 
 const MAX_COVER_BYTES = 5 * 1024 * 1024;
 
@@ -243,6 +244,12 @@ function isRecursiveTarget(backendBase, reqHost) {
 }
 export default async function handler(req, res) {
     try {
+        const parts = req.query.path;
+        if (!Array.isArray(parts) || parts.some(s => typeof s !== 'string' || !s || /[\\/%?#]/.test(s) || s === '.' || s === '..') ||
+            reporterNamespace('/' + parts.join('/'))) {
+            res.setHeader('Cache-Control', 'private, no-store');
+            return res.status(503).json({ ok: false, code: 'REPORTER_RUNTIME_UNAVAILABLE' });
+        }
         for (const key of REQUIRED_ENV) {
             if (!process.env[key]) {
                 return res.status(500).json({ error: `Missing env ${key}` });

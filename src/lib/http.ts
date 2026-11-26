@@ -147,7 +147,11 @@ export type ApiOptions = RequestInit & {
   ownerUnlockToken?: string | null;
 };
 
+import { checkSession, sessionPhase, sessionStamp } from './adminSessionBoundary';
+
 export async function api<T = any>(path: string, init: ApiOptions = {}): Promise<T> {
+  const stamp = sessionStamp();
+  if (sessionPhase(stamp) !== 'open') throw new DOMException('Account transition in progress', 'AbortError');
   const url = apiUrl(path);
 
   const now0 = Date.now();
@@ -181,10 +185,12 @@ export async function api<T = any>(path: string, init: ApiOptions = {}): Promise
       credentials: init.credentials ?? 'include',
     });
   } catch (e: any) {
+    checkSession(stamp);
     netBlockedUntil = Date.now() + NET_BLOCK_MS;
     throw new ApiError('Backend offline', { status: 0, url, body: { cause: e?.message || String(e) } });
   }
 
+  checkSession(stamp);
   // Treat gateway/service failures as backend offline (common when proxy target is down).
   if (res.status === 502 || res.status === 503 || res.status === 504) {
     netBlockedUntil = Date.now() + NET_BLOCK_MS;
@@ -240,5 +246,7 @@ export async function api<T = any>(path: string, init: ApiOptions = {}): Promise
     const text = await res.text().catch(() => '');
     return (text as any) as T;
   }
-  return (await res.json()) as T;
+  const data = await res.json();
+  checkSession(stamp);
+  return data as T;
 }

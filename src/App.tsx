@@ -1,7 +1,7 @@
 // 📁 src/App.tsx
 
-import { useEffect, useState } from 'react';
-import { Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { Routes, Route, Navigate, matchPath, useLocation, useParams } from 'react-router-dom';
 import { Toaster } from 'react-hot-toast';
 
 import { I18nextProvider } from 'react-i18next';
@@ -129,6 +129,7 @@ import LegacyArticleEditRedirect from '@/routes/LegacyArticleEditRedirect';
 // UnifiedLogin deprecated in favor of SimpleLogin for a single flow
 import SimpleLogin from '@pages/auth/SimpleLogin';
 import { RequireRole } from '@/routes/guards';
+import ReporterAreaRoute from '@/components/community/ReporterAreaRoute';
 import SafeOwnerZoneShell from '@/pages/admin/safe-owner-zone/SafeOwnerZoneShell';
 import SafeOwnerZoneHub from '@/pages/admin/safe-owner-zone/SafeOwnerZoneHub';
 import SafeOwnerZoneModule from '@/pages/admin/safe-owner-zone/SafeOwnerZoneModule';
@@ -181,21 +182,19 @@ function CommunitySubmitRedirect() {
 }
 
 function mustChangePasswordFor(user: any): boolean {
-  try {
-    if (sessionStorage.getItem('np_admin_password_changed') === 'true') return false;
-  } catch {}
   return user?.mustChangePassword === true || user?.passwordChangeRequired === true || user?.forcePasswordChange === true;
 }
 
 function isAdminPanelPath(pathname: string): boolean {
   const path = pathname || '/';
-  return path === '/' || path.startsWith('/admin') || path.startsWith('/safe-owner') || path.startsWith('/safeownerzone') || path === '/add' || path.startsWith('/add/') || path.startsWith('/draft-desk') || path.startsWith('/community/reporter');
+  return path === '/' || path.startsWith('/admin') || path.startsWith('/safe-owner') || path.startsWith('/safeownerzone') || path === '/add' || path.startsWith('/add/') || path.startsWith('/draft-desk') || path.startsWith('/community/reporter')
+    || matchPath('/community/my-stories', path) !== null;
 }
 
 function App() {
   if (import.meta.env.DEV) console.log('Router loaded: main admin router');
   const { isDark } = useDarkMode();
-  const { isAuthenticated, user, isLoading, isReady, isRestoring, isSessionResolved } = useAuth();
+  const { isAuthenticated, user, isLoading, isReady, isRestoring, isSessionResolved, restoreSession } = useAuth();
   const location = useLocation();
   const isAuthPage = ['/login', '/admin/login', '/employee/login'].includes(location.pathname);
   const showTranslationUi = translationUiEnabled();
@@ -226,7 +225,24 @@ function App() {
   });
   const mustChangePassword = isAuthenticated && mustChangePasswordFor(user);
   const accountPasswordPath = String(user?.role || '').toLowerCase() === 'founder' ? '/admin/founder/my-account' : '/admin/my-account';
-  const mustChangePasswordBlocked = mustChangePassword && location.pathname.startsWith('/admin') && location.pathname !== accountPasswordPath;
+  const mustChangePasswordBlocked = mustChangePassword && location.pathname !== accountPasswordPath &&
+    (location.pathname.startsWith('/admin') || matchPath('/community/my-stories', location.pathname) !== null);
+  // A link can be used long after bootstrap. Recheck before mounting either Desk,
+  // not after its proof or list effect has started.
+  const initialLocation = useRef(location.key);
+  useEffect(() => { if (location.key !== initialLocation.current) initialLocation.current = ''; }, [location.key]);
+  const restore = useRef(restoreSession);
+  restore.current = restoreSession;
+  const deskLocation = (matchPath('/community/my-stories', location.pathname) || matchPath('/admin/community/my-stories', location.pathname))
+    && location.key !== initialLocation.current && isAuthenticated && hasVerifiedUserRole && !mustChangePassword
+    ? `${location.key}:${user?.id}` : '';
+  const [checkedDesk, setCheckedDesk] = useState('');
+  useEffect(() => {
+    if (!deskLocation) { setCheckedDesk(''); return; }
+    let live = true;
+    void restore.current({ force: true }).then(ok => { if (live && ok) setCheckedDesk(deskLocation); });
+    return () => { live = false; };
+  }, [deskLocation]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -255,7 +271,7 @@ function App() {
       <PublishFlagProvider>
       <I18nextProvider i18n={i18n}>
         <div className={`min-h-screen transition-colors duration-300 ${isDark ? 'bg-slate-900 text-white' : 'bg-white text-black'}`}>
-          <AdminShellBootstrapGate pending={adminBootstrapPending}>
+          <AdminShellBootstrapGate pending={adminBootstrapPending || (!!deskLocation && checkedDesk !== deskLocation)}>
             <Navbar />
             {isAuthenticated && !isAuthPage ? <OwnerBar /> : null}
             {/* Optional: lightweight env overlay for debugging prod vs local differences */}
@@ -335,39 +351,39 @@ function App() {
               <Route path="/broadcast-center" element={<Navigate to="/admin/broadcast-center" replace />} />
 
               {/* Community Reporter Queue & Detail */}
-              <Route path="/admin/community-reporter" element={<AdminModuleRoute moduleKey="community_reporter_queue"><CommunityReporterPage /></AdminModuleRoute>} />
+              <Route path="/admin/community-reporter" element={<ReporterAreaRoute><CommunityReporterPage /></ReporterAreaRoute>} />
               {/* New canonical community reporter queue route (founder/admin view) */}
-              <Route path="/community/reporter" element={<AdminModuleRoute moduleKey="community_reporter_queue"><CommunityReporterPage /></AdminModuleRoute>} />
-              <Route path="/admin/community-reporter-queue" element={<AdminModuleRoute moduleKey="community_reporter_queue"><CommunityReporterPage /></AdminModuleRoute>} />
+              <Route path="/community/reporter" element={<ReporterAreaRoute><CommunityReporterPage /></ReporterAreaRoute>} />
+              <Route path="/admin/community-reporter-queue" element={<ReporterAreaRoute><CommunityReporterPage /></ReporterAreaRoute>} />
               {/* Legacy/typo route kept for backward compatibility */}
               <Route path="/community/reporter-queue" element={<ProtectedRoute><LegacyCommunityReporterQueueRedirect /></ProtectedRoute>} />
               <Route path="/community/reporter-queue/:id" element={<ProtectedRoute><LegacyCommunityReporterQueueDetailRedirect /></ProtectedRoute>} />
               {/* Community Hub root */}
-              <Route path="/community" element={<ProtectedRoute><LockCheckWrapper><CommunityHome /></LockCheckWrapper></ProtectedRoute>} />
+              <Route path="/community" element={<ReporterAreaRoute><LockCheckWrapper><CommunityHome /></LockCheckWrapper></ReporterAreaRoute>} />
               <Route path="/community/youth-pulse-queue" element={<Navigate to="/community/reporter" replace />} />
               <Route path="/community/youth-pulse" element={<Navigate to="/community/reporter" replace />} />
-              <Route path="/community/youth-pulse-contributors" element={<ProtectedRoute><LockCheckWrapper><YouthPulseContributorDirectory /></LockCheckWrapper></ProtectedRoute>} />
-              <Route path="/admin/community-reporter/:id" element={<AdminModuleRoute moduleKey="community_reporter_queue"><CommunityReporterDetailPage /></AdminModuleRoute>} />
+              <Route path="/community/youth-pulse-contributors" element={<ReporterAreaRoute><LockCheckWrapper><YouthPulseContributorDirectory /></LockCheckWrapper></ReporterAreaRoute>} />
+              <Route path="/admin/community-reporter/:id" element={<ReporterAreaRoute><CommunityReporterDetailPage /></ReporterAreaRoute>} />
               {/* Community Reporter – Submit Story (admin + public alias) */}
               <Route path="/admin/community/submit" element={<ProtectedRoute><LockCheckWrapper><CommunitySubmitRedirect /></LockCheckWrapper></ProtectedRoute>} />
               <Route path="/community/submit" element={<ProtectedRoute><LockCheckWrapper><CommunitySubmitRedirect /></LockCheckWrapper></ProtectedRoute>} />
               {/* Community Reporter – My Stories (admin + public alias) */}
-              <Route path="/admin/community/my-stories" element={<ProtectedRoute><LockCheckWrapper><MyCommunityStories /></LockCheckWrapper></ProtectedRoute>} />
-              <Route path="/community/my-stories" element={<ProtectedRoute><LockCheckWrapper><MyCommunityStories /></LockCheckWrapper></ProtectedRoute>} />
+              <Route path="/admin/community/my-stories" element={<ReporterAreaRoute><LockCheckWrapper><MyCommunityStories /></LockCheckWrapper></ReporterAreaRoute>} />
+              <Route path="/community/my-stories" element={<ReporterAreaRoute><LockCheckWrapper><MyCommunityStories /></LockCheckWrapper></ReporterAreaRoute>} />
               {/* Reporter Stories (admin-only, read-only) - query-param style */}
-              <Route path="/community/reporter-stories" element={<ProtectedRoute><LockCheckWrapper><ReporterStoriesAdmin /></LockCheckWrapper></ProtectedRoute>} />
+              <Route path="/community/reporter-stories" element={<ReporterAreaRoute><LockCheckWrapper><ReporterStoriesAdmin /></LockCheckWrapper></ReporterAreaRoute>} />
               {/* Legacy path-param variant retained for backward compatibility: redirect to query style */}
               <Route path="/community/reporter-stories/:reporterKey" element={<Navigate replace to="/community/reporter-stories" />} />
               {/* Reporter Contact Directory (founder/admin only) */}
-              <Route path="/community/reporter-contacts" element={<RequireRole allow={['founder', 'admin']}><LockCheckWrapper><ReporterContactDirectory /></LockCheckWrapper></RequireRole>} />
+              <Route path="/community/reporter-contacts" element={<ReporterAreaRoute management><LockCheckWrapper><ReporterContactDirectory /></LockCheckWrapper></ReporterAreaRoute>} />
               {/* Journalist Applications (founder/admin only) */}
-              <Route path="/community/journalist-applications" element={<RequireRole allow={['founder', 'admin']}><LockCheckWrapper><JournalistApplications /></LockCheckWrapper></RequireRole>} />
+              <Route path="/community/journalist-applications" element={<ReporterAreaRoute management><LockCheckWrapper><JournalistApplications /></LockCheckWrapper></ReporterAreaRoute>} />
               {/* Reporter Portal (admin + public alias) */}
-              <Route path="/admin/community/portal" element={<AdminModuleRoute moduleKey="reporter_portal_admin"><LockCheckWrapper><ReporterPortal /></LockCheckWrapper></AdminModuleRoute>} />
-              <Route path="/admin/reporter-portal-admin" element={<AdminModuleRoute moduleKey="reporter_portal_admin"><LockCheckWrapper><ReporterPortal /></LockCheckWrapper></AdminModuleRoute>} />
-              <Route path="/community/portal" element={<AdminModuleRoute moduleKey="reporter_portal_admin"><LockCheckWrapper><ReporterPortal /></LockCheckWrapper></AdminModuleRoute>} />
+              <Route path="/admin/community/portal" element={<ReporterAreaRoute portal><LockCheckWrapper><ReporterPortal /></LockCheckWrapper></ReporterAreaRoute>} />
+              <Route path="/admin/reporter-portal-admin" element={<ReporterAreaRoute portal><LockCheckWrapper><ReporterPortal /></LockCheckWrapper></ReporterAreaRoute>} />
+              <Route path="/community/portal" element={<ReporterAreaRoute portal><LockCheckWrapper><ReporterPortal /></LockCheckWrapper></ReporterAreaRoute>} />
               {/* Internal founder-only Reporter Portal preview */}
-              <Route path="/community/reporter-portal" element={<FounderRoute><ReporterPortalPreview /></FounderRoute>} />
+              <Route path="/community/reporter-portal" element={<RequireRole allow={['founder']}><ReporterPortalPreview /></RequireRole>} />
               {/* AI Test route removed in favor of the new AI Engine */}
               <Route path="/test-push" element={<ProtectedRoute><LockCheckWrapper><TestNotification /></LockCheckWrapper></ProtectedRoute>} />
               <Route path="/saved-news" element={<ProtectedRoute><LockCheckWrapper><SavedNews /></LockCheckWrapper></ProtectedRoute>} />
@@ -443,7 +459,7 @@ function App() {
               {/* Redirect /founder → /founder/feature-toggles */}
               <Route path="/founder" element={<Navigate to="/founder/feature-toggles" replace />} />
               {/* Founder-only Feature Toggles – Community Reporter */}
-              <Route path="/founder/feature-toggles" element={<FounderRoute><FeatureTogglesCommunityReporter /></FounderRoute>} />
+              <Route path="/founder/feature-toggles" element={<RequireRole allow={['founder']}><FeatureTogglesCommunityReporter /></RequireRole>} />
               {/* Legacy path kept as redirect for backward compatibility */}
               <Route path="/safe-owner" element={<Navigate to="/admin/safe-owner-zone" replace />} />
               {/* New canonical Safe Owner Zone hub */}

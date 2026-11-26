@@ -1,172 +1,157 @@
 import { adminApi } from '@/lib/adminApi';
-import { api } from '@/lib/api';
-import type { CommunityReporterStory } from './types';
+import { requireReporterContract } from './phase5Contract';
+import { requireEditorialSubmission } from './editorialScope';
 
-let loggedStoryShape = false;
+export const publicationLabels = {
+  not_published: 'Not published',
+  draft: 'Linked CMS draft',
+  scheduled: 'Scheduled',
+  published: 'Verified public',
+  unpublished: 'Unpublished',
+  deleted: 'Linked article deleted',
+  unverified: 'Unverified',
+} as const;
 
+export type PublicationStatus = keyof typeof publicationLabels;
+export type DeskStatusFilter = 'pending' | 'approved' | 'rejected' | 'withdrawn' | 'deleted';
 export interface CommunityStoriesQuery {
-  status?: string; // 'all' | 'pending' | 'approved' | 'rejected' | etc.
-  search?: string; // title substring
+  status?: DeskStatusFilter;
+  publicationStatus?: PublicationStatus;
+  search?: string;
+  reporter?: string;
+  language?: string;
+  category?: string;
+  city?: string;
+  district?: string;
+  state?: string;
+  dateFrom?: string;
+  dateTo?: string;
   page?: number;
   limit?: number;
 }
 
-function normalizeCommunityStoriesQuery(params: CommunityStoriesQuery = {}): Record<string, any> {
-  const normalized: Record<string, any> = {};
-
-  const statusVal = String(params.status || '').toLowerCase().trim();
-  if (statusVal && statusVal !== 'all') normalized.status = statusVal;
-
-  const searchVal = String(params.search ?? '').trim();
-  if (searchVal) normalized.search = searchVal;
-
-  const page = typeof params.page === 'number' ? params.page : Number(params.page);
-  if (Number.isFinite(page) && page >= 1) normalized.page = Math.floor(page);
-
-  const limit = typeof params.limit === 'number' ? params.limit : Number(params.limit);
-  if (Number.isFinite(limit) && limit >= 1) normalized.limit = Math.floor(limit);
-
-  return normalized;
+export interface StoryDeskRow {
+  id: string;
+  headline: string;
+  reviewStatus: string;
+  publicationStatus: PublicationStatus;
+  publicUrl: string | null;
+  linkedArticleId: string | null;
+  isDeleted: boolean;
+  canSoftDelete: boolean;
+  canRestore: boolean;
+  canPermanentDelete: boolean;
+  reporterName: string;
+  reporterEmail: string;
+  sourceId: string;
+  language: string;
+  category: string;
+  city: string;
+  district: string;
+  state: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
-function extractStoriesPayload(data: any): CommunityReporterStory[] {
-  if (Array.isArray(data)) return data as CommunityReporterStory[];
-  const root = data || {};
-  return Array.isArray(root.stories)
-    ? (root.stories as CommunityReporterStory[])
-    : Array.isArray(root.items)
-      ? (root.items as CommunityReporterStory[])
-      : Array.isArray(root.rows)
-        ? (root.rows as CommunityReporterStory[])
-        : [];
+export interface StoryPage<T> {
+  items: T[];
+  total: number;
+  page: number;
+  limit: number;
+  pages: number;
 }
 
-function logStoryShapeOnce(source: 'admin' | 'public', items: any[]) {
-  if (!import.meta.env.DEV) return;
-  if (loggedStoryShape) return;
-  const first = Array.isArray(items) && items.length > 0 ? items[0] : null;
-  if (!first || typeof first !== 'object') return;
+export function isStoryId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f\d]{24}$/i.test(value);
+}
 
-  loggedStoryShape = true;
+export function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
 
-  const reporterObj = (first as any).reporter;
-  const reporterKeys = reporterObj && typeof reporterObj === 'object' && !Array.isArray(reporterObj) ? Object.keys(reporterObj) : null;
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value != null && typeof value === 'object' && !Array.isArray(value);
+}
 
-  const f: any = first as any;
-  const submittedByObj = f?.submittedBy && typeof f.submittedBy === 'object' && !Array.isArray(f.submittedBy) ? f.submittedBy : null;
-  const userObj = f?.user && typeof f.user === 'object' && !Array.isArray(f.user) ? f.user : null;
-  const authorObj = f?.author && typeof f.author === 'object' && !Array.isArray(f.author) ? f.author : null;
-  const metaObj = f?.meta && typeof f.meta === 'object' && !Array.isArray(f.meta) ? f.meta : null;
+export function responseMismatch(): never {
+  throw new Error('The reporter response does not match the verified Backend contract.');
+}
 
-  const candidateValues = {
-    headline: f.headline ?? f.title ?? '',
-    reporter: {
-      'reporter.name': reporterObj?.name,
-      reporterName: f.reporterName,
-      submittedByName: f.submittedByName,
-      authorName: f.authorName,
-      'submittedBy.name': submittedByObj?.name,
-      'user.name': userObj?.name,
-      userName: f.userName,
-      name: f.name,
-      contactName: f.contactName,
-      'author.name': authorObj?.name,
-      'reporter.email': reporterObj?.email,
-      reporterEmail: f.reporterEmail,
-      contactEmail: f.contactEmail,
-      email: f.email,
-      authorEmail: f.authorEmail,
-      'submittedBy.email': submittedByObj?.email,
-      'user.email': userObj?.email,
-    },
-    category: {
-      category: f.category,
-      primaryCategory: f.primaryCategory,
-      section: f.section,
-      storyType: f.storyType,
-      topic: f.topic,
-      categoryName: f.categoryName,
-      categorySlug: f.categorySlug,
-      sectionName: f.sectionName,
-      'meta.category': metaObj?.category,
-      'meta.primaryCategory': metaObj?.primaryCategory,
-      'meta.section': metaObj?.section,
-      'meta.storyType': metaObj?.storyType,
-    },
-    language: {
-      lang: f.lang,
-      languageCode: f.languageCode,
-      language: f.language,
-      locale: f.locale,
-      contentLanguage: f.contentLanguage,
-      languageTag: f.languageTag,
-      storyLanguage: f.storyLanguage,
-      'meta.lang': metaObj?.lang,
-      'meta.languageCode': metaObj?.languageCode,
-      'meta.language': metaObj?.language,
-      'meta.locale': metaObj?.locale,
-    },
+export function pageCountMatches(total: unknown, size: number, page: number, limit: number): total is number {
+  if (!isCount(total) || !isCount(page) || page < 1 || !isCount(limit) || limit < 1 || size > limit) return false;
+  const offset = (page - 1) * limit;
+  return size === 0 ? offset >= total : offset + size <= total;
+}
+
+export function readPage<T extends { id: string }>(
+  data: Record<string, unknown>, page: number, limit: number, row: (value: unknown) => T,
+): StoryPage<T> {
+  const { total, items } = data;
+  if (data.page !== page || data.limit !== limit || !Array.isArray(items) ||
+      !pageCountMatches(total, items.length, page, limit)) return responseMismatch();
+  const rows = items.map(row);
+  if (new Set(rows.map(r => r.id.toLowerCase())).size !== rows.length) return responseMismatch();
+  return { items: rows, total, page, limit, pages: Math.max(1, Math.ceil(total / limit)) };
+}
+
+const reviewStates = new Set([
+  'SUBMITTED', 'UNDER_REVIEW', 'NEEDS_REVISION', 'APPROVED', 'REJECTED',
+  'WITHDRAWN', 'DELETED', 'ARCHIVED', 'UNKNOWN',
+]);
+const pendingStates = new Set(['SUBMITTED', 'UNDER_REVIEW', 'NEEDS_REVISION']);
+const readerPath = /^\/api\/public\/news\/[a-f\d]{24}\?lang=(en|hi|gu)$/;
+const text = (value: unknown) => typeof value === 'string' ? value : '';
+
+function deskRow(value: unknown, query: CommunityStoriesQuery): StoryDeskRow {
+  requireEditorialSubmission(value);
+  if (!isRecord(value) || !isStoryId(value.id) || typeof value.reviewStatus !== 'string' ||
+      !reviewStates.has(value.reviewStatus) || typeof value.publicationStatus !== 'string' ||
+      !Object.hasOwn(publicationLabels, value.publicationStatus) || typeof value.isDeleted !== 'boolean') {
+    return responseMismatch();
+  }
+  const publicationStatus = value.publicationStatus as PublicationStatus;
+  const published = publicationStatus === 'published';
+  if (value.isPublished !== published || (value.published !== undefined && value.published !== published) ||
+      (published ? typeof value.publicUrl !== 'string' || !readerPath.test(value.publicUrl) : value.publicUrl !== null)) {
+    return responseMismatch();
+  }
+  const filter = query.publicationStatus;
+  if (filter && (filter === 'not_published' ? published : filter !== publicationStatus)) return responseMismatch();
+  if (query.status === 'deleted' && (!value.isDeleted || value.reviewStatus !== 'DELETED')) return responseMismatch();
+  if (query.status === 'pending' && !pendingStates.has(value.reviewStatus)) return responseMismatch();
+  if (query.status && query.status !== 'pending' && query.status !== 'deleted' &&
+      value.reviewStatus !== query.status.toUpperCase()) return responseMismatch();
+
+  // History/queue rows do not carry these capabilities. Never synthesize them from review status.
+  const manageableType = value.sourceType === null || value.sourceType === 'community' || value.sourceType === 'journalist';
+  const consistentCapabilities = typeof value.canSoftDelete === 'boolean' && typeof value.canRestore === 'boolean' &&
+    typeof value.canPermanentDelete === 'boolean' &&
+    (value.isDeleted ? !value.canSoftDelete : !value.canRestore && !value.canPermanentDelete);
+  const recordOnly = manageableType && value.affectsLiveSite === false && consistentCapabilities;
+  const inDeleted = query.status === 'deleted' && value.isDeleted;
+  return {
+    id: value.id, headline: text(value.headline), reviewStatus: value.reviewStatus,
+    publicationStatus, publicUrl: published ? String(value.publicUrl) : null,
+    linkedArticleId: !['unverified', 'not_published', 'deleted'].includes(publicationStatus) && isStoryId(value.linkedArticleId)
+      ? value.linkedArticleId : null,
+    isDeleted: value.isDeleted,
+    canSoftDelete: recordOnly && !value.isDeleted && value.reviewStatus !== 'DELETED' && value.canSoftDelete === true,
+    canRestore: recordOnly && inDeleted && value.canRestore === true,
+    canPermanentDelete: recordOnly && inDeleted && value.canPermanentDelete === true,
+    reporterName: text(value.reporterName), reporterEmail: text(value.reporterEmail),
+    sourceId: text(value.sourceId), language: text(value.language), category: text(value.category),
+    city: text(value.city), district: text(value.district), state: text(value.state),
+    createdAt: text(value.createdAt), updatedAt: text(value.updatedAt),
   };
-
-  try {
-    console.debug('[communityStories] response shape (first item keys)', {
-      source,
-      topLevelKeys: Object.keys(first),
-      reporterKeys,
-      candidateValues,
-    });
-  } catch {}
 }
 
-export async function fetchCommunityStories(
-  params: CommunityStoriesQuery = {}
-): Promise<CommunityReporterStory[]> {
-  const normalized = normalizeCommunityStoriesQuery(params);
-
-  if (import.meta.env.DEV) {
-    try {
-      console.debug('[communityStories] request', {
-        primary: 'adminApi GET /admin/community/my-stories',
-        fallback: 'api GET /community/my-stories',
-        params: normalized,
-      });
-    } catch {}
-  }
-
-  // Primary (preferred): admin route. In proxy mode this becomes:
-  //   GET /admin-api/admin/community/my-stories  -> backend /api/admin/community/my-stories
-  // This endpoint has been unstable in some environments; fall back safely when it fails.
-  try {
-    const response = await adminApi.get('/community/my-stories', {
-      params: normalized,
-      // @ts-expect-error custom flag used by interceptors
-      skipErrorLog: true,
-    });
-    const items = extractStoriesPayload(response?.data);
-    logStoryShapeOnce('admin', items as any[]);
-    return items;
-  } catch (err: any) {
-    const status = err?.response?.status;
-    const shouldFallback = status === 404 || status === 405 || (typeof status === 'number' && status >= 500);
-
-    if (import.meta.env.DEV) {
-      try {
-        console.warn('[communityStories] primary failed', {
-          status,
-          willFallback: shouldFallback,
-        });
-      } catch {}
-    }
-
-    if (!shouldFallback) throw err;
-
-    const response2 = await api.get('/community/my-stories', {
-      params: normalized,
-      // @ts-expect-error custom flag used by interceptors
-      skipErrorLog: true,
-    });
-    const items2 = extractStoriesPayload(response2?.data);
-    logStoryShapeOnce('public', items2 as any[]);
-    return items2;
-  }
+export async function fetchCommunityStories(query: CommunityStoriesQuery = {}, signal?: AbortSignal): Promise<StoryPage<StoryDeskRow>> {
+  requireReporterContract();
+  const { page = 1, limit = 25 } = query;
+  if (!isCount(page) || page < 1 || !isCount(limit) || limit < 1 || limit > 200) return responseMismatch();
+  const { data } = await adminApi.get<unknown>('/community/my-stories', { params: { ...query, page, limit }, signal });
+  if (!isRecord(data) || data.ok !== true || data.success === false) return responseMismatch();
+  const result = readPage(data, page, limit, row => deskRow(row, query));
+  if (data.pages !== result.pages) return responseMismatch();
+  return result;
 }

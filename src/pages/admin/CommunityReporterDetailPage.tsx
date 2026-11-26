@@ -1,96 +1,101 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate, useLocation, useSearchParams } from 'react-router-dom';
-import { fetchCommunitySubmissionById } from '@/api/adminCommunityReporterApi';
+import { appendPrivateProfileNote, decideSubmission, feedbackEligible, fetchCommunitySubmissionById, objectId, releaseReporterFeedback, reviewable } from '@/api/adminCommunityReporterApi';
 import { CommunitySubmission } from '@/types/CommunitySubmission';
-import { adminApi } from '@/lib/adminApi';
+import { useAuth } from '@/context/AuthContext';
+import { useEditorialAccess } from '@/hooks/useEditorialAccess';
+import { reporterActionError, reporterIsFounder } from '@/lib/communityReporter/phase5Contract';
 import { useNotify } from '@/components/ui/toast-bridge';
 import { formatLocation } from '@/lib/communityReporterUtils';
+import { EditorialScopeError } from '@/lib/communityReporter/editorialScope';
 
 
 export default function CommunityReporterDetailPage() {
   const { id } = useParams<{ id: string }>();
+  return <ReporterDetail key={id} id={id} />;
+}
+
+function ReporterDetail({ id }: { id?: string }) {
+  const { user } = useAuth();
+  const cms = useEditorialAccess();
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const fromReporterStoriesKey: string | undefined = (location.state as any)?.reporterKey;
-  const fromReporterStoriesName: string | undefined = (location.state as any)?.reporterName;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string|null>(null);
   const [submission, setSubmission] = useState<CommunitySubmission | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
-  // Local toast state removed; we use global notify toasts.
+  const [version, reload] = useState(0);
+  const [blocked, setBlocked] = useState(false);
+  const [showContact, setShowContact] = useState(false);
+  const [reason, setReason] = useState('');
+  const [note, setNote] = useState('');
+  const [feedback, setFeedback] = useState('');
+  const [confirmedArticle, setConfirmedArticle] = useState<string | null>(null);
+  const inFlight = useRef(false);
   const notify = useNotify();
-
-  interface CommunityApproveResponse {
-    ok: boolean;
-    success?: boolean;
-    submission: CommunitySubmission;
-    draftArticle?: any | null;
-    article?: any | null;
-  }
 
   useEffect(() => {
     let cancelled = false;
     async function load() {
-      if (!id || id === 'undefined') return;
-      setLoading(true); setError(null);
+      if (!objectId(id)) return;
+      setLoading(true); setError(null); setSubmission(null); setConfirmedArticle(null); setShowContact(false);
       try {
         const s = await fetchCommunitySubmissionById(String(id));
         if (cancelled) return;
-        setSubmission(s);
+        setSubmission(s); setBlocked(false); setFeedback('');
       } catch (e:any) {
         if (cancelled) return;
-        const msg = String(e?.message || 'Failed to load submission');
-        const is404 = msg.includes('HTTP 404');
-        const is401 = msg.includes('HTTP 401');
-        setError(is404 ? 'Submission not found.' : is401 ? 'Please login again.' : 'Failed to load submission.');
+        setError(reporterActionError(e));
       } finally {
         if (!cancelled) setLoading(false);
       }
     }
     load();
     return () => { cancelled = true; };
-  }, [id]);
+  }, [id, version]);
 
   async function handleDecision(decision: 'approve' | 'reject') {
-    if (!id || id === 'undefined') return;
+    if (!submission || !objectId(id) || blocked || inFlight.current || submission.isDeleted || submission.withdrawnAt) return;
+    inFlight.current = true;
     setActionLoading(true); setError(null);
     try {
-      const res = await adminApi.post<CommunityApproveResponse>(`/community-reporter/submissions/${id}/decision`, { decision });
-      const data = res.data as CommunityApproveResponse;
-
-      if (!data || !data.submission) {
-        throw new Error('Invalid response from server');
-      }
-
-      const updated = data.submission;
-      const linkedArticleId = (updated as any).linkedArticleId ?? null;
-      setSubmission(prev => prev ? { ...prev, ...updated } : updated);
-
-      if (decision === 'approve') {
-        const articleLike = data.draftArticle ?? data.article ?? null;
-        if (articleLike && articleLike._id) {
-          const title = (articleLike.title || '').trim();
-          notify.ok(
-            'Story approved',
-            title ? `Draft created in Manage News (Draft tab): ${title}.` : 'Draft created in Manage News (Draft tab).'
-          );
-        } else if (linkedArticleId) {
-          notify.info('Story approved. Already linked to an existing news draft.');
-        } else {
-          notify.ok('Story approved');
-        }
-      } else {
-        notify.ok('Story updated', 'Submission rejected.');
-      }
-
-      // Redirect back respecting origin (My Stories vs previous page)
-      goBack();
-    } catch (e:any) {
-      setError('Failed to update submission. Please try again.');
+      const receipt = await decideSubmission(submission, decision, reason);
+      setSubmission(receipt.story); setConfirmedArticle(receipt.articleId); setReason('');
+      notify.ok(decision === 'reject' ? 'Rejected; not trashed.' : receipt.created ? 'CMS draft created. Nothing was published.' : 'Existing CMS article linked without changes.');
+    } catch (e) {
+      handleFailure(e);
     } finally {
-      setActionLoading(false);
+      inFlight.current = false; setActionLoading(false);
     }
+  }
+
+  function handleFailure(e: unknown) {
+    setBlocked(true); setConfirmedArticle(null); setError(reporterActionError(e));
+    const status = (e as { response?: { status?: number } })?.response?.status;
+    if (e instanceof EditorialScopeError || status === 401 || status === 403) { setSubmission(null); setFeedback(''); setReason(''); setNote(''); }
+  }
+
+  async function sendFeedback(clear: boolean) {
+    if (!submission || !reporterIsFounder(user?.role) || !feedbackEligible(submission) || blocked || inFlight.current) return;
+    if (!window.confirm(clear ? 'Clear the reporter-visible feedback?' : 'Release this text to the reporter? No internal notes will be included.')) return;
+    inFlight.current = true; setActionLoading(true);
+    const text = clear ? null : feedback.trim();
+    try {
+      await releaseReporterFeedback(user?.role, submission, text);
+      setSubmission({ ...submission, reporterFeedback: text }); setFeedback('');
+      notify.ok(clear ? 'Reporter-visible feedback cleared.' : 'Reporter-visible feedback released.');
+    } catch (e) { handleFailure(e); } finally { inFlight.current = false; setActionLoading(false); }
+  }
+
+  async function saveNote() {
+    if (!submission || !objectId(submission.reporterProfileId) || blocked || inFlight.current) return;
+    inFlight.current = true; setActionLoading(true);
+    try {
+      await appendPrivateProfileNote(submission, note);
+      setNote(''); notify.ok('Private note added to the linked staff profile.');
+    } catch (e) { handleFailure(e); } finally { inFlight.current = false; setActionLoading(false); }
   }
 
   function goBack() {
@@ -101,19 +106,14 @@ export default function CommunityReporterDetailPage() {
       return;
     }
     // Prefer returning to Reporter Stories listing if context is available
-    if (fromReporterStoriesKey) {
-      const key = fromReporterStoriesKey.trim();
-      const name = (fromReporterStoriesName || '').trim();
-      const q = new URLSearchParams();
-      q.set('reporterKey', key);
-      if (name) q.set('name', name);
-      navigate(`/community/reporter-stories?${q.toString()}`, { state: { reporterKey: key, reporterName: name } });
+    if (objectId(fromReporterStoriesKey)) {
+      navigate('/community/reporter-stories', { state: { reporterKey: fromReporterStoriesKey } });
       return;
     }
     navigate('/admin/community-reporter');
   }
 
-  if (id === 'undefined') return <div className="max-w-xl"><p className="text-red-600 mb-4">Invalid submission ID.</p><button onClick={goBack} className="px-3 py-1 rounded bg-slate-600 text-white">Back</button></div>;
+  if (!objectId(id)) return <div className="max-w-xl"><p className="text-red-600 mb-4">Invalid submission ID.</p><button onClick={goBack} className="px-3 py-1 rounded bg-slate-600 text-white">Back</button></div>;
   if (loading) return <div>Loading...</div>;
   if (error && !submission) return <div className="max-w-xl"><p className="text-red-600 mb-4">{error}</p><button onClick={goBack} className="px-3 py-1 rounded bg-slate-600 text-white">Back</button></div>;
   if (!submission) return null;
@@ -122,11 +122,6 @@ export default function CommunityReporterDetailPage() {
     const preferred = String(((s as any).reporterName || s.userName || s.name || s.contactName || '')).trim();
     const looksLikeId = /^[a-f0-9]{24}$/i.test(preferred) || /^\d{10,}$/i.test(preferred);
     if (preferred && !looksLikeId) return preferred;
-    const email = String(((s as any).contactEmail || s.email || '')).trim();
-    const fromEmail = email.includes('@') ? email.split('@')[0].trim() : email.trim();
-    if (fromEmail) return fromEmail;
-    const phone = String(((s as any).contactPhone || (s as any).phone || (s as any).whatsapp || '')).trim();
-    if (phone) return phone;
     return '—';
   }
 
@@ -167,9 +162,9 @@ export default function CommunityReporterDetailPage() {
       {error && <div className="mb-3 text-sm bg-red-100 text-red-700 px-3 py-2 rounded border border-red-200">{error}</div>}
       <div className="border rounded bg-white p-3 mb-6">
         <h3 className="text-sm font-semibold mb-3">Submission Details</h3>
+        <p className="mb-2 text-sm text-slate-600">A reporter’s ethics declaration is not independent verification of the facts.</p>
         <div className="space-y-2 text-sm">
           <div><span className="font-semibold">User:</span> {reporterDisplayName}</div>
-          <div><span className="font-semibold">Email:</span> {contactEmail || '—'}</div>
           <div><span className="font-semibold">Location:</span> {(() => {
             const preferred = formatLocation((submission as any).location);
             if (preferred !== '-') return preferred;
@@ -212,7 +207,8 @@ export default function CommunityReporterDetailPage() {
             <div className="mt-1">{derivedLoc.district || '—'}</div>
           </div>
         </div>
-        <div className="mt-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <button className="mt-3 underline text-sm" onClick={() => setShowContact(!showContact)}>{showContact ? 'Hide' : 'Show'} private contact details</button>
+        {showContact && <div className="mt-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <div>
             <div className="font-semibold">Reporter Name</div>
             <div className="mt-1">{reporterDisplayName}</div>
@@ -229,7 +225,7 @@ export default function CommunityReporterDetailPage() {
             <div className="font-semibold">Preferred Method</div>
             <div className="mt-1">{submission.contactMethod || '—'}</div>
           </div>
-        </div>
+        </div>}
         <div className="mt-4 flex flex-wrap gap-2 text-xs">
           {submission.contactOk ? (
             <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-200">Consent: story follow-up</span>
@@ -260,7 +256,7 @@ export default function CommunityReporterDetailPage() {
           const policyNotes: string | null = (submission as any).policyNotes ?? null;
 
           const risk = (() => {
-            if (riskScore === null) return { label: 'Not reviewed', className: 'bg-slate-100 text-slate-600 border border-slate-200' };
+            if (riskScore === null || flags.includes('ai_error') || (riskScore === 0 && !aiTitle && !aiBody)) return { label: 'Not reviewed', className: 'bg-slate-100 text-slate-600 border border-slate-200' };
             if (riskScore <= 30) return { label: `Low (${riskScore})`, className: 'bg-green-100 text-green-700 border border-green-200' };
             if (riskScore <= 70) return { label: `Medium (${riskScore})`, className: 'bg-amber-100 text-amber-800 border border-amber-200' };
             return { label: `High (${riskScore})`, className: 'bg-red-100 text-red-700 border border-red-200' };
@@ -307,17 +303,41 @@ export default function CommunityReporterDetailPage() {
           );
         })()}
       </div>
+      <section className="space-y-2 rounded border p-3">
+        <h2 className="font-semibold">Private editorial record</h2>
+        {typeof submission.internalComment === 'string' && <p>Internal note: {submission.internalComment}</p>}
+        {typeof submission.rejectReason === 'string' && <p>Internal rejection reason: {submission.rejectReason}</p>}
+        {!submission.isDeleted && objectId(submission.reporterProfileId) && <div>
+          <label>Private note for the linked staff profile
+            <textarea className="block border w-full" value={note} onChange={e => setNote(e.target.value)} /></label>
+          <button className="underline" disabled={!note.trim() || actionLoading || blocked} onClick={() => void saveNote()}>Add private profile note</button>
+        </div>}
+        {reviewable(submission.status) && <label>Internal rejection reason (optional; never released)
+          <textarea value={reason} onChange={e => setReason(e.target.value)} className="block border w-full" /></label>}
+      </section>
+      {feedbackEligible(submission) && <section className="mt-4 space-y-2 rounded border p-3">
+        <h2 className="font-semibold">Reporter-visible feedback</h2>
+        <p>{typeof submission.reporterFeedback === 'string' && submission.reporterFeedback ? submission.reporterFeedback : 'No feedback released.'}</p>
+        {reporterIsFounder(user?.role) && <>
+          <label>New text for the reporter (separate from private notes)
+            <textarea className="block w-full border" value={feedback} maxLength={2000} onChange={e => setFeedback(e.target.value)} /></label>
+          <button className="underline" disabled={actionLoading || blocked || !feedback.trim()} onClick={() => void sendFeedback(false)}>Release feedback</button>
+          {submission.reporterFeedback && <button className="ml-4 underline" disabled={actionLoading || blocked} onClick={() => void sendFeedback(true)}>Clear released feedback</button>}
+        </>}
+      </section>}
+      {blocked && <button onClick={() => reload(n => n + 1)} className="underline">Refresh stored record</button>}
+      {confirmedArticle && (cms.canManageNews || cms.canReadOwnDrafts) && <button className="underline" onClick={() => navigate(cms.canManageNews ? `/admin/articles/${confirmedArticle}/edit` : `/draft-desk/${confirmedArticle}`)}>Open linked CMS article</button>}
       <div className="mt-6 flex gap-3 flex-wrap">
-        {String(submission.status || '').toUpperCase() !== 'APPROVED' && (
+        {!submission.isDeleted && !submission.withdrawnAt && (reviewable(submission.status) || (!confirmedArticle && /^(approved|published|published_final)$/i.test(submission.status))) && (
           <button
-            disabled={actionLoading}
+            disabled={actionLoading || blocked}
             onClick={()=> handleDecision('approve')}
             className="px-4 py-2 rounded bg-green-600 text-white disabled:opacity-60"
-          >Approve</button>
+          >{reviewable(submission.status) ? 'Approve and link CMS draft' : 'Confirm editorial handoff'}</button>
         )}
-        {String(submission.status || '').toUpperCase() !== 'REJECTED' && (
+        {!submission.isDeleted && !submission.withdrawnAt && reviewable(submission.status) && (
           <button
-            disabled={actionLoading}
+            disabled={actionLoading || blocked}
             onClick={()=> handleDecision('reject')}
             className="px-4 py-2 rounded bg-red-600 text-white disabled:opacity-60"
           >Reject</button>

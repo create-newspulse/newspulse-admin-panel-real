@@ -1,6 +1,9 @@
 // vite.config.ts
 import { createLogger, defineConfig, loadEnv, type UserConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import routing from './vercel.json';
+import { verifiedReporterAdminOrigin } from './scripts/reporterContractBuild';
+import { reporterPlugin } from './scripts/reporterIngress.mjs';
 
 const stripSlash = (u?: string): string => String(u ?? '').replace(/\/+$/, '');
 const hasPlaceholders = (s?: string) => /[<>]/.test(String(s || ''));
@@ -31,7 +34,7 @@ const isProductionLikeAdminTarget = (u?: string) => {
 };
 
 // https://vitejs.dev/config/
-export default defineConfig(({ command, mode }): UserConfig => {
+export default defineConfig(({ command, mode, isPreview }): UserConfig => {
   const env = loadEnv(mode, process.cwd(), '');
   const baseLogger = createLogger();
   const DEFAULT_LOCAL_BACKEND = 'http://localhost:5000';
@@ -278,6 +281,8 @@ export default defineConfig(({ command, mode }): UserConfig => {
     },
 
     define: {
+      __NP_REPORTER_VERIFIED_ADMIN_ORIGIN__: JSON.stringify(verifiedReporterAdminOrigin(env, command, mode, ADMIN_PROXY_TARGET, routing, isPreview)),
+      __NP_REPORTER_EXPECTED_BUILD__: JSON.stringify(env.REPORTER_RUNTIME_EXPECTED_BUILD || ''),
       // Do NOT override VITE_API_URL here; it must come from real env vars.
       // We only define non-sensitive derived values.
       'import.meta.env.VITE_API_WS': JSON.stringify(API_WS),
@@ -321,7 +326,7 @@ export default defineConfig(({ command, mode }): UserConfig => {
       port: 4173,
       open: true,
     },
-    plugins: [react(), {
+    plugins: [reporterPlugin(env.VITE_REPORTER_PHASE5E1_ADMIN_ORIGIN, ADMIN_PROXY_TARGET), react(), {
       name: 'diagnostic-html-guard',
       configureServer(server) {
         server.middlewares.use((req, _res, next) => {

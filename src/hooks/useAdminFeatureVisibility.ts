@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getAdminFeatureVisibility, putAdminFeatureVisibility } from '@/api/ownerZone';
+import { checkSession, sessionStamp } from '@/lib/adminSessionBoundary';
 import {
   DEFAULT_ADMIN_FEATURE_VISIBILITY,
   normalizeAdminFeatureVisibility,
@@ -9,6 +10,7 @@ import {
 
 let cachedVisibility: AdminFeatureVisibilityState = { ...DEFAULT_ADMIN_FEATURE_VISIBILITY };
 let hasFetchedVisibility = false;
+let generation = 0;
 let inflightVisibilityRequest: Promise<AdminFeatureVisibilityState> | null = null;
 
 function emitVisibility(state: AdminFeatureVisibilityState) {
@@ -24,6 +26,7 @@ function updateCache(state: AdminFeatureVisibilityState) {
 }
 
 export function clearAdminFeatureVisibilityCache() {
+  generation++;
   cachedVisibility = { ...DEFAULT_ADMIN_FEATURE_VISIBILITY };
   hasFetchedVisibility = false;
   inflightVisibilityRequest = null;
@@ -33,10 +36,15 @@ export function clearAdminFeatureVisibilityCache() {
 async function loadVisibility(): Promise<AdminFeatureVisibilityState> {
   if (hasFetchedVisibility) return cachedVisibility;
   if (!inflightVisibilityRequest) {
+    const version = generation, stamp = sessionStamp();
     inflightVisibilityRequest = getAdminFeatureVisibility()
-      .then((state) => updateCache(state))
+      .then((state) => {
+        checkSession(stamp);
+        if (version !== generation) throw new DOMException('Visibility changed', 'AbortError');
+        return updateCache(state);
+      })
       .finally(() => {
-        inflightVisibilityRequest = null;
+        if (version === generation) inflightVisibilityRequest = null;
       });
   }
   return inflightVisibilityRequest;
@@ -51,32 +59,40 @@ export function useAdminFeatureVisibility(options?: { enabled?: boolean }) {
 
   const refresh = useCallback(async () => {
     if (!enabled) return cachedVisibility;
+    const stamp = sessionStamp(), version = generation;
     setIsLoading(true);
     try {
       const next = await loadVisibility();
+      if (stamp !== sessionStamp() || version !== generation) return cachedVisibility;
       setVisibility(next);
       setError(null);
       return next;
     } catch (err) {
+      if (stamp !== sessionStamp() || version !== generation) return cachedVisibility;
       setError(err instanceof Error ? err : new Error('Failed to load feature visibility'));
       setVisibility(cachedVisibility);
       throw err;
     } finally {
-      setIsLoading(false);
+      if (stamp === sessionStamp() && version === generation) setIsLoading(false);
     }
   }, [enabled]);
 
   const save = useCallback(async (nextState: AdminFeatureVisibilityState) => {
+    const stamp = sessionStamp(), version = generation;
+    const current = () => { checkSession(stamp); if (version !== generation) throw new DOMException('Visibility changed', 'AbortError'); };
     setIsSaving(true);
     try {
       await putAdminFeatureVisibility(nextState);
+      current();
       hasFetchedVisibility = false;
       const refreshed = await getAdminFeatureVisibility();
+      current();
       const normalized = updateCache(normalizeAdminFeatureVisibility(refreshed));
       setVisibility(normalized);
       setError(null);
       return normalized;
     } catch (err) {
+      current();
       setError(err instanceof Error ? err : new Error('Failed to save feature visibility'));
       throw err;
     } finally {

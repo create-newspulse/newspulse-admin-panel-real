@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAdminEffectiveAccess, clearAdminEffectiveAccessCache } from '@/hooks/useAdminEffectiveAccess';
 import { ADMIN_MODULE_POLICY_EVENT, normalizeAdminModulePolicy } from '@/lib/adminModulePolicy';
@@ -54,6 +54,18 @@ afterEach(() => {
 });
 
 describe('useAdminEffectiveAccess', () => {
+  it('does not broadcast an old grant over a replacement account denial', async () => {
+    let complete!: (data: unknown) => void;
+    mocks.api.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    mocks.api.mockResolvedValueOnce(accessPayload(false));
+    const view = render(<AccessProbe user={{ id: 'old', role: 'editor' }} />);
+    await waitFor(() => expect(mocks.api).toHaveBeenCalledTimes(1));
+    act(clearAdminEffectiveAccessCache);
+    view.rerender(<AccessProbe user={{ id: 'new', role: 'editor' }} />);
+    await waitFor(() => expect(screen.getByTestId('add-news')).toHaveTextContent(/^locked:/));
+    await act(async () => { complete(accessPayload(true)); });
+    expect(screen.getByTestId('add-news')).toHaveTextContent(/^locked:/);
+  });
   it.each([undefined, 'ALLOWED'])('never overrides an explicit backend denial with reason %s', async reasonCode => {
     const payload = accessPayload(false);
     (payload.access.effectiveModuleAccess.addNews as any).reasonCode = reasonCode;

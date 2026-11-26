@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { checkSession, sessionStamp } from '@/lib/adminSessionBoundary';
 import { api } from '@/lib/http';
 import {
   ADMIN_MODULES,
@@ -34,6 +35,7 @@ const EMPTY_STATE: EffectiveAccessState = {
 let cachedAccountKey = '';
 let cachedState: EffectiveAccessState = EMPTY_STATE;
 let settledAccountKey = '';
+let generation = 0;
 let inflightRequest: { accountKey: string; promise: Promise<EffectiveAccessState> } | null = null;
 
 const LOCAL_MODULE_KEY_BY_BACKEND = Object.entries(BACKEND_MODULE_POLICY_KEY_BY_LOCAL).reduce((acc, [localKey, backendKey]) => {
@@ -51,6 +53,7 @@ function emitAccess(state: EffectiveAccessState) {
 }
 
 export function clearAdminEffectiveAccessCache() {
+  generation++;
   cachedAccountKey = '';
   cachedState = EMPTY_STATE;
   settledAccountKey = '';
@@ -163,10 +166,13 @@ async function loadEffectiveAccess(user: any): Promise<EffectiveAccessState> {
   const key = accountKeyFor(user);
   if (cachedAccountKey === key && cachedState !== EMPTY_STATE) return cachedState;
   if (!inflightRequest || inflightRequest.accountKey !== key) {
+    const version = ++generation, stamp = sessionStamp();
+    const current = () => { checkSession(stamp); if (generation !== version) throw new DOMException('Access changed', 'AbortError'); };
     inflightRequest = {
       accountKey: key,
       promise: fetchEffectiveAccess(user)
       .then((state) => {
+        current();
         cachedAccountKey = key;
         cachedState = state;
         settledAccountKey = key;
@@ -174,11 +180,12 @@ async function loadEffectiveAccess(user: any): Promise<EffectiveAccessState> {
         return state;
       })
       .catch((error) => {
+        current();
         settledAccountKey = key;
         throw error;
       })
       .finally(() => {
-        inflightRequest = null;
+        if (generation === version) inflightRequest = null;
       }),
     };
   }
@@ -189,6 +196,8 @@ export function useAdminEffectiveAccess(options: { user: any; enabled?: boolean 
   const enabled = options.enabled ?? true;
   const user = options.user;
   const currentAccountKey = user ? accountKeyFor(user) : '';
+  const active = useRef('');
+  active.current = enabled ? currentAccountKey : '';
   const [state, setState] = useState<EffectiveAccessState>(() => (currentAccountKey && cachedAccountKey === currentAccountKey ? cachedState : EMPTY_STATE));
   const [isLoading, setIsLoading] = useState(() => Boolean(enabled && user && normalizeRoleId(user?.role) !== 'founder' && cachedAccountKey !== currentAccountKey));
   const [error, setError] = useState<Error | null>(null);
@@ -199,7 +208,7 @@ export function useAdminEffectiveAccess(options: { user: any; enabled?: boolean 
       setIsLoading(false);
       return EMPTY_STATE;
     }
-    if ((cachedAccountKey === currentAccountKey && cachedState !== EMPTY_STATE) || settledAccountKey === currentAccountKey) {
+    if (cachedAccountKey === currentAccountKey && cachedState !== EMPTY_STATE) {
       setState(cachedState);
       setError(null);
       setIsLoading(false);
@@ -207,17 +216,23 @@ export function useAdminEffectiveAccess(options: { user: any; enabled?: boolean 
     }
     setIsLoading(true);
     const startedAt = typeof performance !== 'undefined' ? performance.now() : 0;
+    const stamp = sessionStamp();
+    const loading = loadEffectiveAccess(user);
+    const requestGeneration = generation;
+    const current = () => stamp === sessionStamp() && active.current === currentAccountKey && generation === requestGeneration;
     try {
-      const next = await loadEffectiveAccess(user);
+      const next = await loading;
+      if (!current()) return EMPTY_STATE;
       setState(next);
       setError(null);
       return next;
     } catch (err) {
+      if (!current()) return EMPTY_STATE;
       setError(err instanceof Error ? err : new Error('Failed to load effective access'));
       setState(EMPTY_STATE);
       throw err;
     } finally {
-      setIsLoading(false);
+      if (current()) setIsLoading(false);
       if (import.meta.env.DEV) console.debug('[Auth] effective access resolved', {
         role: normalizeRoleId(user?.role),
         durationMs: Math.round((typeof performance !== 'undefined' ? performance.now() : 0) - startedAt),
@@ -242,12 +257,14 @@ export function useAdminEffectiveAccess(options: { user: any; enabled?: boolean 
     if (typeof window === 'undefined') return;
     const onAccess = (event: Event) => {
       const detail = (event as CustomEvent<EffectiveAccessState>).detail;
+      if (detail !== EMPTY_STATE && cachedAccountKey !== active.current) return;
       setState(detail || EMPTY_STATE);
       setIsLoading(false);
     };
     const onPolicy = (event: Event) => {
       const policy = (event as CustomEvent<AdminModulePolicyMap>).detail;
       if (!policy) return;
+      generation++;
       cachedState = { modulePolicy: policy, backendAccess: {} };
       cachedAccountKey = '';
       settledAccountKey = '';

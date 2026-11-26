@@ -1,4 +1,6 @@
 import axios, { AxiosInstance } from 'axios';
+import { rejectOtherReporterTransport, reporterAdminRequest } from './communityReporter/reporterTransport';
+import { checkResponse, sessionPhase, stampRequest } from './adminSessionBoundary';
 
 // API base (same-origin only)
 // - All frontend requests MUST go through `/admin-api/*` and rely on proxy/rewrites.
@@ -203,6 +205,7 @@ export function getAuthToken(): string | null {
 // - Bearer token auth via localStorage['admin_token']
 // - Cookie-session auth signaled by localStorage['newsPulseAdminAuth']
 export function hasLikelyAdminSession(): boolean {
+  if (sessionPhase() !== 'open') return false;
   if (getAuthToken()) return true;
   if (typeof window === 'undefined') return false;
 
@@ -332,6 +335,8 @@ function throwIfBackendOffline() {
 
 // Normalize path joins so callers can pass '/api/...'
 api.interceptors.request.use((cfg) => {
+  stampRequest(cfg);
+  rejectOtherReporterTransport(cfg.url || '');
   try {
     throwIfBackendOffline();
 
@@ -416,8 +421,9 @@ api.interceptors.request.use((cfg) => {
 
 // Always normalize backend-offline failures (even outside DEV).
 api.interceptors.response.use(
-  (res) => res,
+  (res) => { checkResponse(res.config); return res; },
   (err) => {
+    checkResponse(err?.config);
     if (isDbUnavailableError(err)) {
       markDbUnavailable(err);
       return Promise.reject(err);
@@ -461,6 +467,13 @@ function shouldLogoutOn401(u: unknown): boolean {
 // - Resolves relative paths under /admin/*
 // - Always attaches bearer token when present
 adminApi.interceptors.request.use((cfg) => {
+  stampRequest(cfg);
+  const phase = sessionPhase();
+  const requestPath = pathnameOf(cfg.url);
+  const authAction = /\/(?:login|me)$/.test(requestPath) && phase === 'login';
+  const signout = /\/admin\/logout$/.test(requestPath) && (phase === 'logout' || phase === 'uncertain');
+  if (phase !== 'open' && !authAction && !signout) throw new DOMException('Account transition in progress', 'AbortError');
+  if (reporterAdminRequest(cfg, getAuthToken)) return cfg;
   try {
     throwIfBackendOffline();
 
@@ -520,8 +533,9 @@ adminApi.interceptors.request.use((cfg) => {
 // - 401: clear stored tokens and emit 'np:logout'
 // - 403: mark owner-key required and emit 'np:ownerkey-required'
 adminApi.interceptors.response.use(
-  (res) => res,
+  (res) => { checkResponse(res.config); return res; },
   (error) => {
+    checkResponse(error?.config);
     if (isDbUnavailableError(error)) {
       markDbUnavailable(error);
       return Promise.reject(error);
@@ -565,7 +579,7 @@ adminApi.interceptors.response.use(
       // - In cookie-session mode, we may have no token; clear the marker to avoid auth/UI loops.
       const hasToken = !!getAuthToken();
       const hadSessionSignal = hasToken || hasStoredSessionMarker;
-      const shouldBroadcast = hadSessionSignal && shouldLogoutOn401(url) && !isLoginEndpoint && !isAuthEndpoint;
+      const shouldBroadcast = sessionPhase() === 'open' && hadSessionSignal && shouldLogoutOn401(url) && !isLoginEndpoint && !isAuthEndpoint;
 
       if (!isCommunityQueue && shouldBroadcast) {
         try {

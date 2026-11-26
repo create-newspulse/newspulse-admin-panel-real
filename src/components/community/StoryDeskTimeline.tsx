@@ -1,5 +1,5 @@
-import type { AdminCommunityStory } from '@/lib/api/communityReporterStories';
-import StoryStatusPill, { mapStoryStatus } from '@/components/community/StoryStatusPill';
+import { publicationLabels, type StoryDeskRow } from '@/lib/communityReporter/api';
+import StoryStatusPill from '@/components/community/StoryStatusPill';
 import type { StoryDeskGroup } from '@/components/community/StoryDeskTable';
 
 function fmtDateShort(value?: string) {
@@ -20,7 +20,7 @@ export default function StoryDeskTimeline({
   onView,
 }: {
   groups: StoryDeskGroup[];
-  onView: (story: AdminCommunityStory) => void;
+  onView: (story: StoryDeskRow) => void;
 }) {
   if (groups.length === 0) {
     return (
@@ -36,16 +36,10 @@ export default function StoryDeskTimeline({
         <div key={g.key} className="rounded-xl border border-slate-200 bg-white overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 text-xs text-slate-600">
             <span className="font-medium text-slate-800">{g.label}</span>
-            <span className="ml-2">· {g.items.length}</span>
+            <span className="ml-2">· {g.items.length} on this page</span>
           </div>
           <div className="divide-y divide-slate-200">
             {g.items.map((s) => {
-              const reporterName = safeText(s.reporterName) !== '—'
-                ? safeText(s.reporterName)
-                : safeText(s.reporterEmail) !== '—'
-                  ? safeText(String(s.reporterEmail).split('@')[0])
-                  : '—';
-
               return (
                 <button
                   key={s.id}
@@ -59,7 +53,7 @@ export default function StoryDeskTimeline({
                         {safeText(s.headline)}
                       </div>
                       <div className="mt-1 text-xs text-slate-600 flex flex-wrap gap-x-3 gap-y-1">
-                        <span>Reporter: <span className="font-medium">{reporterName}</span></span>
+                        <span>Reporter: <span className="font-medium">{safeText(s.reporterName)}</span></span>
                         <span>Category: <span className="font-medium">{safeText(s.category)}</span></span>
                         <span>City: <span className="font-medium">{safeText(s.city)}</span></span>
                         <span>Lang: <span className="font-medium">{safeText(s.language).toUpperCase()}</span></span>
@@ -69,7 +63,8 @@ export default function StoryDeskTimeline({
                       </div>
                     </div>
                     <div className="shrink-0">
-                      <StoryStatusPill status={mapStoryStatus(s.status)} />
+                      <StoryStatusPill status={s.reviewStatus} />
+                      <div className="mt-1 text-xs">{publicationLabels[s.publicationStatus]}</div>
                     </div>
                   </div>
                 </button>

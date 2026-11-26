@@ -3,12 +3,13 @@ import { useNavigate } from 'react-router-dom';
 import { Toaster, toast } from 'sonner';
 import { useAuth } from '@context/AuthContext';
 import OtpModal from '@/components/auth/OtpModal';
+import { sessionPhase, sessionStamp } from '@/lib/adminSessionBoundary';
 
 export default function SimpleLogin() {
   const navigate = useNavigate();
-  const { login, user, restoreSession } = useAuth();
-
-  const probeAttemptedRef = useRef(false);
+  const { login, logout, restoreSession, signoutState } = useAuth();
+  const restoreRef = useRef(restoreSession);
+  restoreRef.current = restoreSession;
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -53,42 +54,14 @@ export default function SimpleLogin() {
   // If a cookie-based session is already active, redirect to dashboard.
   // If /admin/me returns 401, that's expected and should not show scary UI.
   useEffect(() => {
-    // Prevent runaway loops: only probe once per mount.
-    if (probeAttemptedRef.current) return;
-    probeAttemptedRef.current = true;
-
+    const stamp = sessionStamp();
+    if (sessionPhase(stamp) !== 'open') return;
     let cancelled = false;
-    const probeMe = async () => {
-      try {
-        const res = await fetch('/admin-api/admin/me', { cache: 'no-store', credentials: 'include' });
-        if (cancelled) return;
-        if (res.ok) {
-          // Cookie-based sessions may be invisible to JS (httpOnly cookie), so the
-          // auth layer can't detect them unless we set a localStorage marker.
-          // Persist a minimal marker to unlock hasLikelyAdminSession().
-          try {
-            localStorage.setItem('newsPulseAdminAuth', JSON.stringify({ ts: Date.now() }));
-          } catch {
-            // If storage fails, still attempt restoreSession.
-          }
-
-          // Hydrate context, then redirect only if restore succeeded.
-          try {
-            await restoreSession({ allowOnAuthPage: true, force: true });
-            if (!cancelled) navigate('/admin/dashboard', { replace: true });
-          } catch {
-            // If restore fails (e.g., session cookie rejected), stay on /login.
-          }
-          return;
-        }
-        // 401/403/404: ignore quietly
-      } catch {
-        // ignore: offline banner already handled by /system/health probe
-      }
-    };
-    probeMe();
+    void restoreRef.current({ allowOnAuthPage: true, force: true }).then(verified => {
+      if (!cancelled && verified && sessionStamp() === stamp) navigate('/admin/dashboard', { replace: true });
+    });
     return () => { cancelled = true; };
-  }, [navigate, restoreSession]);
+  }, [navigate]);
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -105,12 +78,8 @@ export default function SimpleLogin() {
         return;
       }
 
-      // Refetch /admin/me after successful login to ensure role/profile is loaded.
-      try {
-        await restoreSession({ allowOnAuthPage: true, force: true });
-      } catch {}
-      // Re-read user after login (context state updated)
-      toast.success(`Welcome ${user?.name || email}`);
+      if (sessionPhase() !== 'open') return;
+      toast.success('Signed in.');
       navigate('/admin/dashboard', { replace: true });
     } catch (err: any) {
       const status = err?.status ?? err?.response?.status;
@@ -214,7 +183,13 @@ export default function SimpleLogin() {
           <p className="mt-1 text-sm text-slate-600">Founder • Admin • Employee</p>
           <p className="mt-4 text-xs text-slate-400">Sign in to access your News Pulse Admin Panel securely.</p>
 
-          <form className="mt-8 space-y-6" onSubmit={onSubmit}>
+          {signoutState ? <div role="status" className="mt-4 rounded border p-4">
+            {signoutState === 'pending' ? 'Signing out. Private views are locked.' : <>
+              Server logout could not be confirmed. Private views remain locked. Retry sign-out; if it cannot be confirmed, close this browser and contact your administrator.
+              <button type="button" onClick={() => logout()} className="ml-2 underline">Retry sign-out</button>
+            </>}
+          </div> : null}
+          <form className="mt-8 space-y-6" onSubmit={onSubmit} hidden={!!signoutState}>
             <div className="space-y-1">
               <label htmlFor="email" className="text-sm font-medium text-slate-700">Email</label>
               <div className="relative">

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { toast } from 'react-hot-toast';
 import { accountErrorMessage, changeOwnPassword } from '@/api/accountApi';
+import { checkSession, credentialWrite, sessionStamp } from '@/lib/adminSessionBoundary';
 
 type AccountPasswordFormProps = {
   title?: string;
@@ -24,7 +25,6 @@ export default function AccountPasswordForm({
   description = 'Change Password is for your own account only.',
   currentPasswordHelper,
   buttonLabel = 'Update Password',
-  onChanged,
 }: AccountPasswordFormProps) {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -52,19 +52,17 @@ export default function AccountPasswordForm({
     setError(null);
     setSubmitting(true);
     try {
-      const res: any = await changeOwnPassword({ currentPassword, newPassword, confirmPassword });
-      if (res?.success === false || res?.ok === false) {
-        const message = res?.message || 'Failed to change password';
-        setError(message);
-        toast.error(message);
-        return;
+      const stamp = sessionStamp();
+      const res = await credentialWrite(stamp, () => changeOwnPassword({ currentPassword, newPassword, confirmPassword }));
+      checkSession(stamp);
+      if ((res?.success !== true && res?.ok !== true) || res?.ok === false || res?.success === false) {
+        throw new Error('Password update could not be confirmed');
       }
-      try { sessionStorage.setItem('np_admin_password_changed', 'true'); } catch {}
-      toast.success('Password updated successfully');
+      toast.success('Password updated. Sign in again with your new password.');
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      onChanged?.();
+      window.dispatchEvent(new CustomEvent('np:logout'));
     } catch (err) {
       const message = passwordErrorMessage(err);
       setError(message);

@@ -3,6 +3,8 @@ import { useMemo, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getFounderFeatureToggles, patchFounderFeatureToggles, type FounderFeatureToggles } from '@/lib/adminApi.ts';
 import { useNotify } from '@/components/ui/toast-bridge';
+import { MyStoriesAvailability } from './FeatureTogglesPage';
+import { allowedOperation } from '../../../scripts/reporterRoutes.mjs';
 
 // ON = closed, OFF = open
 type CommunityFeatureToggles = FounderFeatureToggles;
@@ -23,14 +25,24 @@ function formatVisibilityLabel(isClosed: boolean) {
 }
 
 export default function FeatureTogglesCommunityReporter() {
-  const { isFounder } = useAuth();
+  if (!allowedOperation('GET', '/admin/founder/feature-toggles')) return (
+    <section className="space-y-4"><h1 className="text-2xl font-bold">Community Reporter Feature Toggles</h1>
+      <p role="status">Founder switches unavailable: the verified Reporter API does not support these stored switches. No values have been changed.</p>
+      <MyStoriesAvailability /></section>
+  );
+  return <StoredFounderSwitches />;
+}
+
+function StoredFounderSwitches() {
+  const { isFounder, user } = useAuth();
   const notify = useNotify();
   const queryClient = useQueryClient();
   const [saveState, setSaveState] = useState<SaveState | null>(null);
 
-  const { data, isLoading, isError, error } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['founder-feature-toggles'],
     queryFn: async (): Promise<CommunityFeatureToggles> => getFounderFeatureToggles(),
+    enabled: isFounder,
   });
 
   const currentToggles = useMemo(
@@ -39,7 +51,7 @@ export default function FeatureTogglesCommunityReporter() {
   );
 
   const mutation = useMutation({
-    mutationFn: async (partial: Partial<CommunityFeatureToggles>) => patchFounderFeatureToggles(partial),
+    mutationFn: async (partial: Partial<CommunityFeatureToggles>) => patchFounderFeatureToggles(partial, user?.role),
     onSuccess: (saved, variables) => {
       queryClient.setQueryData(['founder-feature-toggles'], saved);
       queryClient.invalidateQueries({ queryKey: ['founder-feature-toggles'] });
@@ -66,14 +78,12 @@ export default function FeatureTogglesCommunityReporter() {
     },
   });
 
-  const saving = mutation.isPending;
+  const saving = mutation.isPending || saveState?.kind === 'error';
 
   const handleToggleChange = (nextPatch: Partial<CommunityFeatureToggles>) => {
+    if (!isFounder || !data || saving || isError) return;
     setSaveState(null);
-    mutation.mutate({
-      ...currentToggles,
-      ...nextPatch,
-    });
+    mutation.mutate(nextPatch);
   };
 
   return (
@@ -88,6 +98,10 @@ export default function FeatureTogglesCommunityReporter() {
       {saveState && (
         <div className={`p-4 border rounded ${saveState.kind === 'success' ? 'border-emerald-300 text-emerald-700 bg-emerald-50' : 'border-red-300 text-red-700 bg-red-50'}`}>
           {saveState.message}
+          {saveState.kind === 'error' && <button className="ml-3 underline" onClick={async () => {
+            const result = await refetch();
+            if (result.isSuccess) setSaveState(null);
+          }}>Refresh stored switches before retrying</button>}
           {saveState.kind === 'success' && currentToggles.updatedAt ? (
             <span className="ml-2 text-xs text-current/80">Updated {new Date(currentToggles.updatedAt).toLocaleString()}.</span>
           ) : null}
@@ -107,7 +121,7 @@ export default function FeatureTogglesCommunityReporter() {
 
       {isLoading && <div className="p-4 border rounded">Loading…</div>}
 
-      {!isLoading && data && (
+      {!isLoading && !isError && isFounder && data && (
         <section className="space-y-6 max-w-2xl">
           <div className="flex items-center justify-between border rounded-xl p-4">
             <div>
@@ -154,7 +168,8 @@ export default function FeatureTogglesCommunityReporter() {
             />
           </div>
 
-          {saving && <div className="text-sm text-slate-500">Saving…</div>}
+          <MyStoriesAvailability />
+          {mutation.isPending && <div className="text-sm text-slate-500">Saving…</div>}
         </section>
       )}
     </div>
@@ -167,6 +182,7 @@ function InlineToggleSwitch({ checked, disabled, onChange }: ToggleProps) {
   return (
     <button
       type="button"
+      disabled={disabled}
       aria-pressed={checked}
       onClick={() => {
         if (!disabled) onChange(!checked);

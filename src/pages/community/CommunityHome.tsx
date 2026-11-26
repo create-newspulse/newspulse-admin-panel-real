@@ -1,58 +1,13 @@
 import { Link } from 'react-router-dom';
 import { Users, LayoutGrid, FileText, PenSquare } from 'lucide-react';
 import { ContactRound } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { fetchCommunityStats } from '@/api/adminCommunityReporterApi';
-import { toast } from 'react-hot-toast';
-import { listReporterContacts } from '@/lib/api/reporterDirectory';
-
-type UiCommunityStats = {
-  pendingStories: number;
-  approvedStories: number;
-  rejectedStories: number;
-  totalReporters: number;
-  verifiedJournalists: number;
-};
+import { fetchCommunityStats } from '@/lib/communityAdminApi';
+import { isReporterContractReady } from '@/lib/communityReporter/phase5Contract';
+import { useStoryDeskRead } from '@/components/community/useStoryDeskRead';
 
 export default function CommunityHome() {
-  const [stats, setStats] = useState<UiCommunityStats | null>(null);
-  const [statsError, setStatsError] = useState<string | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    async function load() {
-      try {
-        const [s, allReporters, journalistReporters] = await Promise.all([
-          fetchCommunityStats(),
-          // Use a tiny page to get total reporter count from the backend.
-          listReporterContacts({ page: 1, limit: 1 }).catch(() => null),
-          // Verified journalists aren't exposed as a first-class stats endpoint yet;
-          // approximate by counting in a reasonably sized list.
-          listReporterContacts({ page: 1, limit: 500, type: 'journalist' }).catch(() => null),
-        ]);
-
-        const totalReporters = typeof allReporters?.total === 'number' ? allReporters.total : 0;
-        const journalistRows = (journalistReporters?.rows ?? journalistReporters?.items ?? []) as any[];
-        const verifiedJournalists = journalistRows.filter((r) => String(r?.verificationLevel || '').toLowerCase() === 'verified').length;
-
-        const norm: UiCommunityStats = {
-          pendingStories: s.pendingCount,
-          approvedStories: s.approvedCount,
-          rejectedStories: s.rejectedCount,
-          totalReporters,
-          verifiedJournalists,
-        };
-        if (!cancelled) setStats(norm);
-      } catch (e: any) {
-        const status = e?.response?.status;
-        if (status === 401) {
-          try { toast.error('Session expired. Please log in again'); } catch {}
-        }
-        if (!cancelled) setStatsError('Failed to load stats');
-      }
-    }
-    load();
-    return () => { cancelled = true; };
-  }, []);
+  const { data: stats, error: statsError, loading } = useStoryDeskRead(isReporterContractReady() ? fetchCommunityStats : null);
+  const missing = loading ? 'Loading…' : 'Unavailable';
   // Breadcrumbs are globally rendered; keep local minimal description
   return (
     <div className="px-6 py-4 max-w-6xl mx-auto space-y-8">
@@ -64,27 +19,17 @@ export default function CommunityHome() {
         <div>
           <h1 className="text-3xl font-bold tracking-tight">Community Hub</h1>
           <p className="text-sm text-slate-600 mt-1">Central place for Community Reporter and Youth Pulse community tools.</p>
-          {/* Top stats pills with higher contrast for accessibility */}
-          <div className="mt-3 grid grid-cols-3 gap-3">
-            <button
-              className="inline-flex items-center gap-2 rounded-full bg-slate-200 px-4 py-1 text-xs md:text-sm text-slate-700 dark:bg-slate-700 dark:text-slate-100"
-            >
-              <span>Pending stories</span>
-              <span className="font-semibold text-slate-900 dark:text-white">{stats?.pendingStories ?? 0}</span>
-            </button>
-            <button
-              className="inline-flex items-center gap-2 rounded-full bg-slate-200 px-4 py-1 text-xs md:text-sm text-slate-700 dark:bg-slate-700 dark:text-slate-100"
-            >
-              <span>Total reporters</span>
-              <span className="font-semibold text-slate-900 dark:text-white">{stats?.totalReporters ?? 0}</span>
-            </button>
-            <button
-              className="inline-flex items-center gap-2 rounded-full bg-slate-200 px-4 py-1 text-xs md:text-sm text-slate-700 dark:bg-slate-700 dark:text-slate-100"
-            >
-              <span>Verified journalists</span>
-              <span className="font-semibold text-slate-900 dark:text-white">{stats?.verifiedJournalists ?? 0}</span>
-            </button>
-          </div>
+          <dl className="mt-3 grid gap-3 sm:grid-cols-3">
+            {[
+              ['Pending submissions (stats statuses)', stats?.pendingByStoredStatus],
+              ['Directory contact records (all)', stats?.directoryContacts],
+              ['Contacts marked verified (all types)', stats?.directoryContactsMarkedVerified],
+            ].map(([label, value]) => <div key={label} className="rounded bg-slate-100 px-4 py-2 text-sm">
+              <dt>{label}</dt><dd className="font-semibold">{value ?? missing}</dd>
+            </div>)}
+          </dl>
+          <p className="mt-2 text-xs text-slate-600">Current counts, all dates. Private reporter drafts are excluded. Pending uses the Community stats endpoint’s stored pending, under-review, pending-Founder and new statuses, without the Desk’s Deleted filter.
+            Directory records include removed contacts; a verification flag is not proof of registration or professional status.</p>
           {statsError && (
             <div className="mt-2 text-xs text-red-700">{statsError}</div>
           )}
@@ -95,7 +40,7 @@ export default function CommunityHome() {
         <HubCard
           to="/community/portal"
           title="Reporter Portal"
-          description="Live portal oversight for login, dashboard, submissions, profile, and submit-story activity"
+          description="Authorized submission totals and recent activity; account totals are shown only when available"
           icon={<Users className="w-6 h-6" />}
           variant="primary"
         />
@@ -109,7 +54,7 @@ export default function CommunityHome() {
         <HubCard
           to="/community/my-stories"
           title="My Community Stories"
-          description="Reporter-owned submission history with admin oversight tools"
+          description="Submission review history, publication evidence, and record lifecycle"
           icon={<PenSquare className="w-6 h-6" />}
           variant="neutral"
         />

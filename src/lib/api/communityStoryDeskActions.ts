@@ -1,76 +1,41 @@
 import { adminApi } from '@/lib/adminApi';
+import { isRecord, isStoryId, responseMismatch, type StoryDeskRow } from '@/lib/communityReporter/api';
+import { isReporterContractReady, reporterCanManage, requireReporterContract } from '@/lib/communityReporter/phase5Contract';
+import { hasPrivateDraftEvidence, isEditorialSubmission } from '@/lib/communityReporter/editorialScope';
 
-function normalizeActionResult(data: any): { ok: boolean; message?: string } {
-  if (!data || typeof data !== 'object') return { ok: true };
-  const ok = data.ok === true || data.success === true || data.status === 'ok';
-  if (data.ok === false || data.success === false) {
-    return { ok: false, message: data.message || data.error || data.details };
-  }
-  // If the backend uses ok/success flags, honor them. Otherwise treat 2xx as success.
-  return { ok: ok || (data.ok == null && data.success == null), message: data.message };
-}
+export type DeskAction = 'trash' | 'restore' | 'permanent';
+const isTimestamp = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v;
 
-function readableActionError(err: any, fallback: string): string {
-  const status = err?.response?.status;
-  const data = err?.response?.data;
-  const msg =
-    (data && (data.message || data.error || data.details))
-    || err?.message
-    || fallback;
-
-  if (status === 401) return 'Unauthorized. Please log in again.';
-  if (status === 403) return 'Forbidden. You do not have permission to do that.';
-  if (status === 404) return 'Not found. This record may have already been deleted.';
-  if (typeof status === 'number' && status >= 500) return msg || 'Server error. Please try again.';
-  return msg || fallback;
-}
-
-function requireId(id: string) {
-  const clean = String(id || '').trim();
-  if (!clean) throw new Error('Missing record id');
-  return clean;
-}
-
-// Community Story Desk actions (record-level only)
-// Canonical backend routes (single route per action; no guessing/fallback):
-// - POST /api/admin/community-reporter/submissions/:id/decision { decision: 'reject' }
-// - POST /api/admin/community-reporter/submissions/:id/restore
-// - POST /api/admin/community-reporter/submissions/:id/hard-delete
-//
-// Note: `adminApi` automatically prefixes these under `/admin/*`.
-
-export async function moveCommunityStoryRecordToDeleted(id: string) {
-  const safeId = encodeURIComponent(requireId(id));
-  try {
-    const res = await adminApi.post(`/community-reporter/submissions/${safeId}/decision`, { decision: 'reject' });
-    const normalized = normalizeActionResult(res?.data);
-    if (!normalized.ok) throw new Error(normalized.message || 'Move to Deleted failed');
-    return res?.data;
-  } catch (e: any) {
-    throw new Error(readableActionError(e, 'Failed to move record to Deleted'));
+export function canPerformDeskAction(action: DeskAction, row: StoryDeskRow, role: unknown) {
+  if (!isReporterContractReady() || !reporterCanManage(role) || !isEditorialSubmission(row) || !isStoryId(row.id)) return false;
+  switch (action) {
+    case 'trash': return row.isDeleted === false && row.canSoftDelete === true;
+    case 'restore': return row.isDeleted === true && row.canRestore === true;
+    case 'permanent': return row.isDeleted === true && row.canPermanentDelete === true;
+    default: return false;
   }
 }
 
-export async function restoreCommunityStoryRecord(id: string) {
-  const safeId = encodeURIComponent(requireId(id));
-  try {
-    const res = await adminApi.post(`/community-reporter/submissions/${safeId}/restore`);
-    const normalized = normalizeActionResult(res?.data);
-    if (!normalized.ok) throw new Error(normalized.message || 'Restore failed');
-    return res?.data;
-  } catch (e: any) {
-    throw new Error(readableActionError(e, 'Failed to restore record'));
+// These are receipt-only operations, not editorial decisions or CMS writes.
+export async function performDeskAction(action: DeskAction, row: StoryDeskRow, role: unknown) {
+  requireReporterContract();
+  if (!canPerformDeskAction(action, row, role)) throw new Error('Record action unavailable.');
+  const base = `/community-reporter/submissions/${row.id}`;
+  const { data } = action === 'permanent'
+    ? await adminApi.delete<unknown>(`${base}/permanent`)
+    : await adminApi.post<unknown>(`${base}/${action}`);
+  const expected = { trash: 'soft_delete', restore: 'restore', permanent: 'permanent_delete' }[action];
+  const deleted = action !== 'restore';
+  if (!isRecord(data) || hasPrivateDraftEvidence(data) || data.ok !== true || data.success !== true || data.action !== expected ||
+      data.id !== row.id || data.affectsLiveSite !== false || data.isDeleted !== deleted) return responseMismatch();
+  const after = data.row;
+  if (action === 'permanent') {
+    if (after !== null) return responseMismatch();
+  } else if (!isRecord(after) || hasPrivateDraftEvidence(after) || after.id !== row.id || after.isDeleted !== deleted ||
+      after.canSoftDelete !== !deleted || after.canRestore !== deleted || after.canPermanentDelete !== deleted) {
+    return responseMismatch();
   }
-}
-
-export async function permanentlyDeleteCommunityStoryRecord(id: string) {
-  const safeId = encodeURIComponent(requireId(id));
-  try {
-    const res = await adminApi.post(`/community-reporter/submissions/${safeId}/hard-delete`);
-    const normalized = normalizeActionResult(res?.data);
-    if (!normalized.ok) throw new Error(normalized.message || 'Permanent delete failed');
-    return res?.data;
-  } catch (e: any) {
-    throw new Error(readableActionError(e, 'Failed to delete record permanently'));
-  }
+  if (action === 'trash' && data.alreadyDeleted !== true && !isTimestamp(data.deletedAt)) return responseMismatch();
+  if (action === 'restore' && (!isTimestamp(data.restoredAt) || typeof data.status !== 'string' ||
+      !data.status.trim() || ['deleted', 'trash'].includes(data.status.trim().toLowerCase()))) return responseMismatch();
 }

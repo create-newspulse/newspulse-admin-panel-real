@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import { fetchCommunitySubmissions } from '@/api/adminCommunityReporterApi';
-import { normalizeError } from '@/lib/error';
+import { reporterActionError } from '@/lib/communityReporter/phase5Contract';
 import {
   CONTRIBUTOR_DIRECTORY_STORAGE_KEY,
   buildYouthContributorDirectory,
@@ -11,35 +11,23 @@ import {
   type YouthPulseSubmission,
 } from '@/lib/youthPulseCommunity';
 
-function readContributorMeta(): Record<string, YouthPulseContributorMeta> {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(CONTRIBUTOR_DIRECTORY_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 export default function YouthPulseContributorDirectory() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [submissions, setSubmissions] = useState<YouthPulseSubmission[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'watchlist' | 'paused'>('all');
-  const [meta, setMeta] = useState<Record<string, YouthPulseContributorMeta>>(() => readContributorMeta());
+  const [meta, setMeta] = useState<Record<string, YouthPulseContributorMeta>>({});
   const [selectedId, setSelectedId] = useState('');
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try {
-      window.localStorage.setItem(CONTRIBUTOR_DIRECTORY_STORAGE_KEY, JSON.stringify(meta));
+      window.localStorage.removeItem(CONTRIBUTOR_DIRECTORY_STORAGE_KEY);
     } catch {
       // Ignore storage issues.
     }
-  }, [meta]);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -48,19 +36,15 @@ export default function YouthPulseContributorDirectory() {
       setLoading(true);
       setError('');
       try {
-        let records = await fetchCommunitySubmissions({ status: 'all', page: 1, limit: 300 });
-        if (!Array.isArray(records) || records.length === 0) {
-          records = await fetchCommunitySubmissions({ page: 1, limit: 300 });
-        }
+        const records = await fetchCommunitySubmissions({ status: 'all', page: 1, limit: 100, sourceType: 'youth_pulse' });
         const normalized = records
           .map((item) => normalizeYouthPulseSubmission(item as Record<string, any>))
           .filter((item): item is YouthPulseSubmission => Boolean(item));
         if (cancelled) return;
         setSubmissions(normalized);
-      } catch (err: any) {
+      } catch (err) {
         if (cancelled) return;
-        const normalized = normalizeError(err, 'Failed to load the Youth Pulse contributor directory.');
-        setError(normalized.message);
+        setSubmissions([]); setError(reporterActionError(err));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -92,18 +76,7 @@ export default function YouthPulseContributorDirectory() {
     });
   }, [contributors, searchQuery, statusFilter]);
 
-  const selectedContributor = filteredContributors.find((item) => item.id === selectedId)
-    || contributors.find((item) => item.id === selectedId)
-    || filteredContributors[0]
-    || null;
-
-  useEffect(() => {
-    if (!selectedContributor) {
-      setSelectedId('');
-      return;
-    }
-    setSelectedId((current) => current || selectedContributor.id);
-  }, [selectedContributor]);
+  const selectedContributor = filteredContributors.find((item) => item.id === selectedId) ?? null;
 
   function updateContributorMeta(id: string, update: YouthPulseContributorMeta) {
     setMeta((current) => ({
@@ -121,7 +94,7 @@ export default function YouthPulseContributorDirectory() {
         <div className="text-xs font-semibold uppercase tracking-[0.2em] text-slate-500">Community Hub</div>
         <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-900">Youth Pulse Contact Directory</h1>
         <p className="mt-2 max-w-3xl text-sm text-slate-600">
-          Dedicated contributor directory for Youth Pulse Community submissions. This stays separate from Reporter Contact Directory and keeps Youth contributor notes and status in a distinct admin view.
+          Youth Pulse submission contacts, not registered accounts. Local working notes and labels last only until you leave this screen; they do not change account standing.
         </p>
         <div className="mt-4 flex flex-wrap gap-2 text-sm">
           <Link to="/community" className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-slate-700 hover:bg-slate-50">
@@ -169,14 +142,12 @@ export default function YouthPulseContributorDirectory() {
               <thead>
                 <tr className="border-b border-slate-200 text-left text-xs uppercase tracking-wide text-slate-500">
                   <th className="px-3 py-3">Full Name</th>
-                  <th className="px-3 py-3">Email</th>
-                  <th className="px-3 py-3">Mobile</th>
                   <th className="px-3 py-3">College</th>
                   <th className="px-3 py-3">City</th>
                   <th className="px-3 py-3">State</th>
                   <th className="px-3 py-3">Submissions</th>
                   <th className="px-3 py-3">Approved</th>
-                  <th className="px-3 py-3">Published</th>
+                  <th className="px-3 py-3">Verified public stories</th>
                   <th className="px-3 py-3">Last Submission</th>
                   <th className="px-3 py-3">Status</th>
                 </tr>
@@ -184,11 +155,11 @@ export default function YouthPulseContributorDirectory() {
               <tbody>
                 {loading ? (
                   <tr>
-                    <td colSpan={11} className="px-3 py-8 text-center text-slate-500">Loading Youth Pulse contributors…</td>
+                    <td colSpan={9} className="px-3 py-8 text-center text-slate-500">Loading Youth Pulse contributors…</td>
                   </tr>
                 ) : filteredContributors.length === 0 ? (
                   <tr>
-                    <td colSpan={11} className="px-3 py-8 text-center text-slate-500">No contributors matched the current filters.</td>
+                    <td colSpan={9} className="px-3 py-8 text-center text-slate-500">{error ? 'Contributor records unavailable.' : 'No contributors matched the current filters.'}</td>
                   </tr>
                 ) : (
                   filteredContributors.map((contributor) => (
@@ -197,15 +168,13 @@ export default function YouthPulseContributorDirectory() {
                       onClick={() => setSelectedId(contributor.id)}
                       className={`cursor-pointer border-b border-slate-100 transition hover:bg-slate-50 ${selectedContributor?.id === contributor.id ? 'bg-slate-50' : 'bg-white'}`}
                     >
-                      <td className="px-3 py-3 align-top font-medium text-slate-900">{contributor.fullName}</td>
-                      <td className="px-3 py-3 align-top">{contributor.email}</td>
-                      <td className="px-3 py-3 align-top">{contributor.mobile}</td>
+                      <td className="px-3 py-3 align-top font-medium text-slate-900"><button type="button" className="underline" onClick={() => setSelectedId(contributor.id)}>{contributor.fullName}</button></td>
                       <td className="px-3 py-3 align-top">{contributor.college}</td>
                       <td className="px-3 py-3 align-top">{contributor.city}</td>
                       <td className="px-3 py-3 align-top">{contributor.state}</td>
                       <td className="px-3 py-3 align-top">{contributor.submissionsCount}</td>
                       <td className="px-3 py-3 align-top">{contributor.approvedCount}</td>
-                      <td className="px-3 py-3 align-top">{contributor.publishedCount}</td>
+                      <td className="px-3 py-3 align-top">Unavailable</td>
                       <td className="px-3 py-3 align-top whitespace-nowrap">{contributor.lastSubmissionLabel}</td>
                       <td className="px-3 py-3 align-top">
                         <span className="inline-flex rounded-full border border-slate-200 bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
@@ -232,7 +201,7 @@ export default function YouthPulseContributorDirectory() {
                 <DirectoryField label="Mobile" value={selectedContributor.mobile} />
                 <DirectoryField label="College" value={selectedContributor.college} />
                 <DirectoryField label="City / State" value={`${selectedContributor.city}, ${selectedContributor.state}`} />
-                <DirectoryField label="Submission Counts" value={`${selectedContributor.submissionsCount} total · ${selectedContributor.approvedCount} approved · ${selectedContributor.publishedCount} published`} />
+                <DirectoryField label="Loaded submission records" value={`${selectedContributor.submissionsCount} in sample · ${selectedContributor.approvedCount} with approval labels · verified public count unavailable`} />
                 <DirectoryField label="Last Submission" value={selectedContributor.lastSubmissionLabel} />
 
                 <div>
@@ -266,7 +235,7 @@ export default function YouthPulseContributorDirectory() {
             <h2 className="text-lg font-semibold">Directory Guardrails</h2>
             <div className="mt-4 space-y-3 text-sm text-slate-300">
               <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">Separate from Reporter Contact Directory so Youth Pulse contributor handling stays distinct.</div>
-              <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">Counts are derived from Youth Pulse community submissions and linked draft/article states.</div>
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">Counts are limited to the loaded Youth intake page (up to 100 records). A stored approval or article status is not public-edition evidence.</div>
               <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">Status and internal notes are stored only for this Youth Pulse contributor view.</div>
             </div>
           </div>

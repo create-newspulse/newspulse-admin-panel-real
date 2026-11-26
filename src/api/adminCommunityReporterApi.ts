@@ -1,167 +1,96 @@
-import { CommunitySubmission } from '@/types/CommunitySubmission';
 import { adminApi } from '@/lib/adminApi';
-import { debug } from '@/lib/debug';
+import { isEditorialSubmission, requireEditorialSubmission } from '@/lib/communityReporter/editorialScope';
+import { pageCountMatches } from '@/lib/communityReporter/api';
+import { reporterIsFounder, requireReporterContract } from '@/lib/communityReporter/phase5Contract';
+import type { CommunitySubmission } from '@/types/CommunitySubmission';
 
-// Canonical paginated submissions list via adminApi
-export async function fetchCommunitySubmissions(params: { page?: number; limit?: number; status?: string } = {}): Promise<CommunitySubmission[]> {
-  const res = await adminApi.get('/community-reporter/submissions', { params });
-  const data = res?.data ?? {};
-  const items = Array.isArray(data)
-    ? data
-    : Array.isArray((data as any).items)
-      ? (data as any).items
-      : Array.isArray((data as any).submissions)
-        ? (data as any).submissions
-        : Array.isArray((data as any).data)
-          ? (data as any).data
-          : [];
-  return items.map((s: any) => ({
-    id: String(s.id ?? s._id ?? s.ID ?? s.uuid ?? ''),
-    headline: s.headline ?? '',
-    body: s.body ?? '',
-    category: s.category ?? '',
-    status: s.status ?? 'pending',
-    ...s,
-  }));
+const base = '/community-reporter';
+export function objectId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{24}$/i.test(value);
+}
+
+function submissionPath(id: string) {
+  requireReporterContract();
+  if (!objectId(id)) throw new Error('Invalid submission reference.');
+  return `${base}/submissions/${id}`;
+}
+
+function submissionFrom(raw: CommunitySubmission | undefined, id: string): CommunitySubmission {
+  requireEditorialSubmission(raw);
+  if (!raw || (raw._id ?? raw.id) !== id || (raw.id != null && raw.id !== id) || typeof raw.status !== 'string') {
+    throw new Error('Submission identity was not confirmed.');
+  }
+  return { ...raw, id };
 }
 
 export async function fetchCommunitySubmissionById(id: string): Promise<CommunitySubmission> {
-  const path = `/community-reporter/submissions/${id}`;
-  try {
-    const res = await adminApi.get(path);
-    const s = res.data?.submission ?? res.data ?? {};
-    return {
-      id: String(s.id ?? s._id ?? s.ID ?? s.uuid ?? id),
-      headline: s.headline ?? '',
-      body: s.body ?? '',
-      category: s.category ?? '',
-      status: s.status ?? 'pending',
-      ...s,
-    };
-  } catch (e: any) {
-    const status = e?.response?.status;
-    if (status) throw new Error(`HTTP ${status}`);
-    throw e;
+  const { data, status } = await adminApi.get(submissionPath(id));
+  if (status !== 200 || data?.success !== true || data.ok === false) throw new Error('Submission unavailable.');
+  return submissionFrom(data.submission, id);
+}
+
+export async function fetchCommunitySubmissions(params: { page?: number; limit?: number; status?: string; sourceType?: string } = {}): Promise<CommunitySubmission[]> {
+  requireReporterContract();
+  const { data, status } = await adminApi.get(`${base}/submissions`, { params });
+  if (status !== 200 || data?.success !== true || data.ok === false || !Array.isArray(data.submissions)) throw new Error('Submission list unavailable.');
+  data.submissions.forEach(requireEditorialSubmission);
+  return data.submissions;
+}
+
+export async function listCommunityReporterQueue(params: { status: 'pending' | 'rejected'; page: number; limit: number; sourceType?: string }) {
+  requireReporterContract();
+  const { data, status } = await adminApi.get(`${base}/queue`, { params });
+  const meta = data?.meta;
+  if (status !== 200 || data?.ok !== true || data.success === false || !Array.isArray(data.items)
+    || !meta || meta.page !== params.page || meta.limit !== params.limit || meta.statusFilter !== params.status
+    || !pageCountMatches(meta.total, data.items.length, params.page, params.limit)) throw new Error('Queue page unavailable.');
+  // A leaking page invalidates its total as well. Do not keep the remaining rows or retry on another route.
+  data.items.forEach(requireEditorialSubmission);
+  return { items: data.items as CommunitySubmission[], total: meta.total as number };
+}
+
+export function reviewable(status: unknown) {
+  return typeof status === 'string' && /^(submit|submitted|new|pending|under_review|underreview|review|ai_reviewed|pending_founder|pending_founder_review|pendingfounder|pendingfounderreview|needs_revision|revision_requested)$/i.test(status);
+}
+
+export function feedbackEligible(story: CommunitySubmission) {
+  return isEditorialSubmission(story) && !story.isDeleted && !story.withdrawnAt && /^(approved|rejected|needs_revision|revision_requested|published)$/i.test(story.status);
+}
+
+export async function decideSubmission(selected: CommunitySubmission, decision: 'approve' | 'reject', reason?: string) {
+  requireReporterContract();
+  requireEditorialSubmission(selected);
+  const id = selected.id;
+  if ((selected._id != null && selected._id !== id) || selected.isDeleted || selected.withdrawnAt ||
+      selected.sourceType === 'youth_pulse' || (!reviewable(selected.status) &&
+      !(decision === 'approve' && /^(approved|published|published_final)$/i.test(selected.status)))) throw new Error('Decision unavailable.');
+  const { status, data } = await adminApi.post(`${submissionPath(id)}/decision`, {
+    decision, ...(decision === 'reject' && reason?.trim() ? { rejectReason: reason.trim() } : {}),
+  });
+  if (status !== 200 || data?.ok !== true || data.success !== true) throw new Error('Decision not confirmed.');
+  const story = submissionFrom(data.submission, id);
+  if (decision === 'reject') {
+    if (!/^rejected$/i.test(story.status)) throw new Error('Rejection not confirmed.');
+    return { story, articleId: null, created: false };
   }
+  if (!/^(approved|published|published_final)$/i.test(story.status) || typeof data.created !== 'boolean'
+    || !objectId(data.articleId) || story.linkedArticleId !== data.articleId) throw new Error('CMS handoff not confirmed.');
+  return { story, articleId: data.articleId, created: data.created as boolean };
 }
 
-export async function fetchCommunityReporterSubmissions(params?: { status?: 'pending' | 'rejected' | 'all'; page?: number; limit?: number }) {
-  const query = { status: params?.status ?? 'pending', page: params?.page, limit: params?.limit };
-  const res = await adminApi.get('/community-reporter/submissions', { params: query });
-  const data = res?.data ?? {};
-  const submissions = Array.isArray(data)
-    ? data
-    : Array.isArray((data as any).submissions)
-      ? (data as any).submissions
-      : Array.isArray((data as any).items)
-        ? (data as any).items
-        : Array.isArray((data as any).data)
-          ? (data as any).data
-          : [];
-  return { submissions };
+export async function releaseReporterFeedback(role: unknown, story: CommunitySubmission, text: string | null) {
+  if (!reporterIsFounder(role) || !feedbackEligible(story)) throw new Error('Founder and existing decision required.');
+  const reporterFeedback = text === null ? null : text.trim();
+  if (reporterFeedback !== null && (!reporterFeedback || reporterFeedback.length > 2000)) throw new Error('Invalid reporter feedback.');
+  const { status, data } = await adminApi.patch(`${submissionPath(story.id)}/reporter-feedback`, { reporterFeedback });
+  if (status !== 200 || data?.ok !== true || data.success === false) throw new Error('Reporter feedback not confirmed.');
 }
 
-// New explicit queue fetch with filter parameters passed to backend.
-export async function listCommunityReporterQueue(params: {
-  status: 'pending' | 'rejected';
-  priority?: 'ALL' | 'FOUNDER_REVIEW' | 'EDITOR_REVIEW' | 'LOW_PRIORITY';
-  risk?: 'ALL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'FLAGGED';
-  source?: 'community' | 'journalists';
-  aiPickOnly?: boolean;
-}) {
-  const query: Record<string, any> = { status: params.status };
-  if (params.priority && params.priority !== 'ALL') query.priority = params.priority;
-  if (params.risk && params.risk !== 'ALL') query.risk = params.risk;
-  if (params.source) query.source = params.source; // omit when ALL
-  if (params.aiPickOnly) query.aiPick = true;
-  try {
-    // Use canonical backend route for the queue
-    const res = await adminApi.get('/community-reporter/queue', { params: query });
-    const data = res?.data ?? {};
-    const submissions = Array.isArray(data.submissions)
-      ? data.submissions
-      : Array.isArray(data.items)
-        ? data.items
-        : Array.isArray(data.data)
-          ? data.data
-          : Array.isArray(data)
-            ? data
-            : [];
-    if (import.meta.env.DEV) debug('[communityReporterQueue] params', query, 'count=', submissions.length);
-    return { submissions };
-  } catch (err: any) {
-    const status = err?.response?.status;
-    if (import.meta.env.DEV) debug('[communityReporterQueue:error]', status, err?.message);
-    throw err;
-  }
-}
-
-// Simple helper with default status, guaranteed Authorization via adminApi
-export async function fetchCommunityReporterQueue(status: 'pending' | 'rejected' = 'pending') {
-  const { submissions } = await listCommunityReporterQueue({ status });
-  return submissions;
-}
-
-// Community Stats API wrapper and type
-export interface CommunityStats {
-  pendingCount: number;
-  rejectedCount: number;
-  approvedCount: number;
-  totalStories: number;
-}
-
-export async function fetchCommunityStats(): Promise<CommunityStats> {
-  const res = await adminApi.get('/community/stats');
-  const s = res?.data ?? {};
-  const stats: CommunityStats = {
-    pendingCount: Number(s.pendingCount ?? s.pendingStories ?? s.pending ?? 0),
-    rejectedCount: Number(s.rejectedCount ?? s.rejectedStories ?? s.rejected ?? 0),
-    approvedCount: Number(s.approvedCount ?? s.approvedStories ?? s.approved ?? 0),
-    totalStories: Number(s.totalStories ?? s.total ?? 0),
-  };
-  return stats;
-}
-
-// Actions: restore and hard-delete for rejected/trash tab
-export async function restoreCommunitySubmission(id: string) {
-  // Canonical admin path under /api/admin/community-reporter
-  // Frontend base uses adminApi, which prefixes with /admin-api in dev
-  try {
-    const res = await adminApi.post(`/community-reporter/submissions/${id}/restore`);
-    return res?.data ?? { ok: true };
-  } catch (err: any) {
-    const status = err?.response?.status;
-    if (import.meta.env.DEV) debug('[restoreCommunitySubmission:error]', status, err?.message);
-    throw err;
-  }
-}
-
-export async function hardDeleteCommunitySubmission(id: string) {
-  try {
-    const res = await adminApi.post(`/community-reporter/submissions/${id}/hard-delete`);
-    return res?.data ?? { ok: true };
-  } catch (err: any) {
-    const status = err?.response?.status;
-    if (import.meta.env.DEV) debug('[hardDeleteCommunitySubmission:error]', status, err?.message);
-    throw err;
-  }
-}
-
-// Normalized reporter contacts list for the Reporter Contact Directory page
-export async function listContacts(params: Record<string, any> = {}) {
-  const res = await adminApi.get('/community-reporter/contacts', { params });
-
-  type ApiPayload = {
-    ok?: boolean;
-    success?: boolean;
-    status?: number;
-    data?: any[];
-    total?: number;
-  };
-
-  const payload = res.data as ApiPayload;
-  const contacts = Array.isArray(payload.data) ? payload.data : [];
-  const total = typeof payload.total === 'number' ? payload.total : contacts.length;
-
-  return { contacts, total };
+export async function appendPrivateProfileNote(story: CommunitySubmission, note: string) {
+  requireReporterContract();
+  requireEditorialSubmission(story);
+  // The note belongs to the staff profile, not to a mailbox, directory contact or reporter account.
+  if (!objectId(story.reporterProfileId) || story.isDeleted || !note.trim()) throw new Error('A linked staff profile and note are required.');
+  const { status, data } = await adminApi.post(`${base}/network/profiles/${story.reporterProfileId}/notes`, { message: note.trim() });
+  if (status !== 200 || data?.ok !== true || data.success === false) throw new Error('Private profile note not confirmed.');
 }

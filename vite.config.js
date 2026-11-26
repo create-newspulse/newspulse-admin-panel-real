@@ -1,5 +1,8 @@
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
+import routing from './vercel.json';
+import { verifiedReporterAdminOrigin } from './scripts/reporterContractBuild';
+import { reporterPlugin } from './scripts/reporterIngress.mjs';
 import { fileURLToPath, URL } from 'node:url';
 const r = (p) => fileURLToPath(new URL(p, import.meta.url));
 const stripSlash = (u) => (u ? u.replace(/\/+$/, '') : u);
@@ -40,7 +43,7 @@ const isProductionLikeAdminTarget = (u) => {
     }
 };
 // https://vitejs.dev/config/
-export default defineConfig(({ command, mode }) => {
+export default defineConfig(({ command, mode, isPreview }) => {
     const env = loadEnv(mode, process.cwd(), '');
     const DEFAULT_LOCAL_BACKEND = 'http://localhost:5000';
     const DEV_SERVER_PORT = 5173;
@@ -133,7 +136,7 @@ export default defineConfig(({ command, mode }) => {
         });
     };
     return {
-        plugins: [react()],
+        plugins: [reporterPlugin(env.VITE_REPORTER_PHASE5E1_ADMIN_ORIGIN, DEV_BACKEND_ORIGIN), react()],
         envPrefix: 'VITE_',
         resolve: {
             alias: {
@@ -209,6 +212,8 @@ export default defineConfig(({ command, mode }) => {
             },
         },
         define: {
+            __NP_REPORTER_EXPECTED_BUILD__: JSON.stringify(env.REPORTER_RUNTIME_EXPECTED_BUILD || ''),
+            __NP_REPORTER_VERIFIED_ADMIN_ORIGIN__: JSON.stringify(verifiedReporterAdminOrigin(env, command, mode, DEV_BACKEND_ORIGIN, routing, isPreview)),
             'import.meta.env.VITE_API_WS': JSON.stringify(API_WS),
             'import.meta.env.VITE_SITE_NAME': JSON.stringify(env.VITE_SITE_NAME ?? ''),
         },

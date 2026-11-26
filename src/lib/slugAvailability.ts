@@ -1,4 +1,6 @@
 import { adminApiClient } from '@/lib/adminApiClient';
+import { articleEditionGroupKey, articleEditionLanguage, type Article } from '@/lib/api/articles';
+import { articleCmsId } from '@/lib/articleLifecycle';
 
 export type SlugAvailabilityResult = {
   available: boolean;
@@ -8,6 +10,9 @@ export type SlugAvailabilityResult = {
 export async function checkSlugAvailability(opts: {
   slug: string;
   excludeId?: string | null;
+  edition?: Article;
+  language?: 'en' | 'hi' | 'gu';
+  canonicalSourceId?: string | null;
 }): Promise<SlugAvailabilityResult> {
   const slug = (opts.slug || '').trim();
   const excludeId = (opts.excludeId || '').trim();
@@ -16,36 +21,32 @@ export async function checkSlugAvailability(opts: {
 
   const endpoint = `articles/slug/${encodeURIComponent(slug)}`;
 
+  const { status, data } = await adminApiClient.get<unknown>(endpoint, {
+    params: { ...(excludeId ? { excludeId } : {}), ...(opts.language ? { lang: opts.language } : {}) },
+  });
+  const denied = { available: false, reason: 'Slug ownership could not be confirmed.' };
+  const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+  if (status !== 200 || !record(data)) return denied;
+  if (data.exists === false && Object.keys(data).length === 1) return { available: true };
+  if (['exists', 'available', 'isAvailable', 'article', 'data'].some(key => key in data) ||
+      data.ok === false || data.success === false) return denied;
+  // The mounted endpoint returns the matching document; excludeId is not a uniqueness verdict.
+  // A parent/group reference alone is not the identity of this language edition.
+  const owner = opts.edition;
+  const mongoId = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{24}$/i.test(v);
+  if (!owner || !mongoId(opts.canonicalSourceId) || !mongoId(excludeId) || !mongoId(data._id) ||
+      articleCmsId(owner) !== excludeId || (data.id != null && data.id !== data._id) ||
+      (data.articleId != null && data.articleId !== excludeId) ||
+      (data.sourceNewsId != null && data.sourceNewsId !== excludeId) ||
+      (data._id !== excludeId && !(owner._id === data._id && owner.sourceNewsId === excludeId && data.sourceNewsId === excludeId)) ||
+      (data.sourceArticleId != null && data.sourceArticleId !== opts.canonicalSourceId) ||
+      (data.translationMeta != null && (!record(data.translationMeta) || (data.translationMeta.sourceArticleId != null &&
+        data.translationMeta.sourceArticleId !== opts.canonicalSourceId)))) return denied;
   try {
-    const res = await adminApiClient.get(endpoint, {
-      params: excludeId ? { excludeId } : undefined,
-    });
-
-    const raw = res?.data as any;
-    const candidate = raw?.data && typeof raw.data === 'object' ? raw.data : raw;
-
-    // Backend-approved route may return:
-    // - 200 with { available: true }
-    // - 200 with { exists: true }
-    // - 200 with { article: {...} } (slug taken)
-    // - 200 with { ok: true } + additional fields
-    const explicitlyAvailable = candidate?.available === true || candidate?.isAvailable === true || candidate?.exists === false;
-    if (explicitlyAvailable) return { available: true };
-
-    const explicitlyTaken = candidate?.available === false || candidate?.isAvailable === false || candidate?.exists === true;
-    const hasArticle = Boolean(candidate?.article?._id || candidate?._id || candidate?.id);
-    if (explicitlyTaken || hasArticle) {
-      return { available: false, reason: candidate?.reason || candidate?.message || 'Slug already exists' };
-    }
-
-    // Default conservative: if we got a successful response but can't infer, treat as taken.
-    return { available: false, reason: candidate?.reason || candidate?.message || 'Slug already exists' };
-  } catch (e: any) {
-    const status = e?.response?.status;
-    // If endpoint isn't implemented or slug not found (commonly 404 => available), do not block.
-    if (status === 404 || status === 405) return { available: true };
-    throw e;
-  }
+    if (articleEditionLanguage(data) !== opts.language || articleEditionLanguage(owner) !== opts.language ||
+        articleEditionGroupKey(data) !== articleEditionGroupKey(owner)) return denied;
+  } catch { return denied; }
+  return { available: true };
 }
 
 export function buildSlugSuggestions(baseSlug: string, count = 3): string[] {
